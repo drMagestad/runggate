@@ -1,0 +1,14 @@
+# Modelo simple del tanque T1, usado para predecir consecuencias.
+# No tiene que ser perfecto: tiene que anticipar los peligros con margen.
+dt: 0.5            # paso de simulación (s de planta)
+
+# Lógica del PLC que se repite en cada paso (igual que el programa real).
+logic:
+  - "P1_RUN = P1_RUN and not (LEVEL >= 95 and not HH_BYPASS)"   # disparo HH cableado
+
+# Dinámica: derivada de cada variable (unidades por segundo).
+derivatives:
+  LEVEL: "2.0 * (P1_SPEED / 100) * P1_RUN - 1.5 * (P2_RUN and V2_OPEN) - 0.3 * (V2_OPEN and not P2_RUN)"
+
+limits:
+  LEVEL: [0, 100]

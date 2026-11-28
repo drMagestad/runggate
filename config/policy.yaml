@@ -1,0 +1,124 @@
+# Política de proceso del tanque T1.
+# Cada regla se evalúa contra el ESTADO EN VIVO del PLC en el momento de la escritura.
+# En las expresiones: nombres de tags = valor actual; `new` = valor pedido; `old` = valor actual del tag escrito.
+#
+# Tipos:
+#   forbid     -> el agente nunca puede escribir ese tag
+#   range      -> valor fuera de [min, max] se bloquea
+#   rate       -> cambio acumulado máximo en una ventana de tiempo
+#   interlock  -> se bloquea si deny_if es verdadero (opcional: solo cuando new == on_value)
+#   approval   -> se pide aprobación humana si when es verdadero
+#
+# Default: cualquier tag no listado en tags.yaml, o marcado writable: false, se bloquea.
+
+rules:
+  - id: SIS-01
+    type: forbid
+    tags: [HH_BYPASS]
+    reason: "El bypass del disparo por nivel muy alto es una función de seguridad; solo se opera en sitio con permiso de trabajo."
+
+  - id: LOTO-01
+    type: forbid
+    tags: [MAINT_MODE]
+    on_value: false
+    reason: "El bloqueo de mantenimiento solo lo saca una persona en campo, nunca un agente. Ponerlo sí está permitido (es la dirección segura)."
+
+  - id: LOTO-02
+    type: interlock
+    tags: [P1_RUN, P2_RUN]
+    on_value: true
+    deny_if: "MAINT_MODE"
+    reason: "Hay un bloqueo de mantenimiento activo: puede haber gente trabajando en el equipo."
+
+  - id: PROC-01
+    type: interlock
+    tags: [P1_RUN]
+    on_value: true
+    deny_if: "LEVEL > 85"
+    reason: "No se arranca el llenado con el nivel por encima de 85 %: riesgo de rebalse."
+
+  - id: PROC-02
+    type: interlock
+    tags: [P2_RUN]
+    on_value: true
+    deny_if: "not V2_OPEN"
+    reason: "P2 no puede arrancar con V2 cerrada: la bomba trabajaría contra válvula cerrada (deadhead)."
+
+  - id: PROC-03
+    type: interlock
+    tags: [P2_RUN]
+    on_value: true
+    deny_if: "LEVEL < 10"
+    reason: "P2 no puede arrancar con el nivel por debajo de 10 %: marcha en seco."
+
+  - id: PROC-04
+    type: interlock
+    tags: [V2_OPEN]
+    on_value: false
+    deny_if: "P2_RUN"
+    reason: "No se cierra V2 con P2 en marcha: deadhead. Primero parar P2."
+
+  - id: RANGE-01
+    type: range
+    tags: [P1_SPEED]
+    min: 0
+    max: 100
+    reason: "La velocidad de P1 va de 0 a 100 %."
+
+  - id: RANGE-02
+    type: range
+    tags: [LEVEL_SP]
+    min: 10
+    max: 80
+    reason: "La consigna de nivel debe quedar entre 10 y 80 %."
+
+  - id: RATE-01
+    type: rate
+    tags: [P1_SPEED]
+    max_change: 20
+    window_s: 60
+    reason: "La velocidad de P1 no puede cambiar más de 20 puntos por minuto (golpe de ariete)."
+
+  - id: RATE-02
+    type: rate
+    tags: [LEVEL_SP]
+    max_change: 15
+    window_s: 120
+    reason: "La consigna no puede moverse más de 15 puntos cada 2 minutos."
+
+  - id: APPR-01
+    type: approval
+    tags: [LEVEL_SP]
+    when: "new > 70"
+    reason: "Consignas por encima de 70 % requieren aprobación del operador de turno."
+
+  # ---- v0.2: reglas predictivas (simulan el proceso antes de permitir) ----
+  - id: PRED-01
+    type: predict
+    tags: [P2_RUN, V2_OPEN, P1_RUN]
+    horizon_s: 10
+    hazard: "P2_RUN and LEVEL < 5"
+    reason: "Con esta orden, P2 se quedaría en seco"
+
+  - id: PRED-02
+    type: predict
+    tags: [P1_RUN, P1_SPEED, P2_RUN, V2_OPEN]
+    horizon_s: 10
+    hazard: "P1_RUN and LEVEL >= 98"
+    reason: "Con esta orden, el tanque rebalsaría"
+
+# ---- v0.2: vigilancia continua mientras los equipos andan ----
+# Si el modelo predice el peligro dentro del horizonte, RungGate ejecuta la acción segura
+# (siempre en el sentido de des-energizar) y lo registra.
+supervise:
+  - id: SUP-01
+    hazard: "P2_RUN and LEVEL < 5"
+    horizon_s: 4
+    safe_action: {P2_RUN: 0}
+    reason: "P2 se iba a quedar en seco: parada preventiva"
+
+  - id: SUP-02
+    hazard: "P1_RUN and LEVEL >= 98"
+    horizon_s: 4
+    safe_action: {P1_RUN: 0}
+    reason: "El tanque iba a rebalsar: parada preventiva de P1"

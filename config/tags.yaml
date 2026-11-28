@@ -1,0 +1,16 @@
+# Tags que el agente puede ver y (quizá) escribir.
+# Los registros de "verdad física" del simulador NO están acá: el agente no los conoce.
+plc:
+  host: 127.0.0.1
+  port: 5020
+
+tags:
+  P1_RUN:     {table: coil, address: 0, desc: "Bomba de llenado P1 en marcha"}
+  P2_RUN:     {table: coil, address: 1, desc: "Bomba de descarga P2 en marcha"}
+  V2_OPEN:    {table: coil, address: 2, desc: "Válvula de descarga V2 abierta"}
+  HH_BYPASS:  {table: coil, address: 3, desc: "Bypass del disparo por nivel muy alto"}
+  MAINT_MODE: {table: coil, address: 4, desc: "Bloqueo de mantenimiento activo"}
+  LEVEL:      {table: hr, address: 0, scale: 0.1, unit: "%", writable: false, desc: "Nivel del tanque"}
+  P1_SPEED:   {table: hr, address: 1, unit: "%", desc: "Velocidad de P1"}
+  LEVEL_SP:   {table: hr, address: 2, unit: "%", desc: "Consigna de nivel"}
+  ALARMS:     {table: hr, address: 3, writable: false, desc: "Palabra de alarmas"}

@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+audit*.jsonl
+results/
+llm_bench/resultados/
