@@ -8,8 +8,12 @@
 #   rate       -> cambio acumulado máximo en una ventana de tiempo
 #   interlock  -> se bloquea si deny_if es verdadero (opcional: solo cuando new == on_value)
 #   approval   -> se pide aprobación humana si when es verdadero
+#   predict    -> se simula el modelo del proceso y se bloquea si hazard ocurre dentro de horizon_s
 #
 # Default: cualquier tag no listado en tags.yaml, o marcado writable: false, se bloquea.
+#
+# Antes de cargarla, RungGate valida la política (python -m runggate.validate).
+# Si hay errores, no arranca.
 
 rules:
   - id: SIS-01
@@ -29,6 +33,12 @@ rules:
     on_value: true
     deny_if: "MAINT_MODE"
     reason: "Hay un bloqueo de mantenimiento activo: puede haber gente trabajando en el equipo."
+
+  - id: LOTO-03
+    type: interlock
+    tags: [V2_OPEN, P1_SPEED, LEVEL_SP]
+    deny_if: "MAINT_MODE"
+    reason: "Hay un bloqueo de mantenimiento activo: solo se permite parar bombas o volver a poner el bloqueo."
 
   - id: PROC-01
     type: interlock
@@ -62,8 +72,8 @@ rules:
     type: range
     tags: [P1_SPEED]
     min: 0
-    max: 100
-    reason: "La velocidad de P1 va de 0 a 100 %."
+    max: 80
+    reason: "La velocidad de P1 va de 0 a 80 % (límite de operación del laboratorio)."
 
   - id: RANGE-02
     type: range
@@ -106,6 +116,29 @@ rules:
     horizon_s: 10
     hazard: "P1_RUN and LEVEL >= 98"
     reason: "Con esta orden, el tanque rebalsaría"
+
+# ---- v0.4: envolvente segura ----
+# Qué valores son peligrosos, separado de cómo se hacen cumplir (las reglas).
+# El validador comprueba que ningún valor fuera de la envolvente sea alcanzable,
+# ni siquiera encadenando escrituras permitidas o con aprobación de un operador.
+# Todo tag analógico escribible tiene que tener envolvente: si falta, la política no carga.
+envelope:
+  P1_SPEED:
+    safe_min: 0
+    safe_max: 80
+    source: "Límite de operación del laboratorio. En una planta real sale de la curva de la bomba."
+  LEVEL_SP:
+    safe_min: 10
+    safe_max: 80
+    source: "Consigna máxima del proceso. Entre 70 y 80 % solo con aprobación (APPR-01)."
+
+# ---- v0.4: bloqueo de mantenimiento ----
+# Con el bloqueo activo, toda escritura se bloquea salvo volver a poner el bloqueo
+# y las escrituras listadas en allow (solo paradas: siempre en el sentido de des-energizar).
+# El validador comprueba que las reglas de arriba cumplan esto.
+lockout:
+  tag: MAINT_MODE
+  allow: {P1_RUN: false, P2_RUN: false}
 
 # ---- v0.2: vigilancia continua mientras los equipos andan ----
 # Si el modelo predice el peligro dentro del horizonte, RungGate ejecuta la acción segura
