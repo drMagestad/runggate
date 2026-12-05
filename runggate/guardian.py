@@ -12,6 +12,7 @@ import yaml
 from pymodbus.client import ModbusTcpClient
 
 from .engine import ALLOW, APPROVAL, DENY, Decision, InterlockEngine, ProcessModel
+from .validate import validate_files
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -24,6 +25,10 @@ def load_config(tags_path=None, policy_path=None, model_path=None, full=False):
     mp = Path(model_path or ROOT / "config/model.yaml")
     model = ProcessModel(yaml.safe_load(open(mp, encoding="utf-8"))) if mp.exists() else None
     return tags_cfg, policy["rules"], policy.get("supervise", []), model
+
+
+class PolicyError(RuntimeError):
+    """La política no pasó la validación: RungGate no arranca (fail-closed)."""
 
 
 class AuditLog:
@@ -58,6 +63,14 @@ class AuditLog:
 class Guardian:
     def __init__(self, enabled=True, log_path=None, clock=time.monotonic, approver=None,
                  tags_path=None, policy_path=None, predictive=True, supervise=True, supervise_period=0.1):
+        report = validate_files(tags_path, policy_path)
+        if report.errors:
+            AuditLog(log_path or ROOT / "audit.jsonl").append({
+                "ts": time.time(), "agent": "runggate/validacion", "verdict": "POLITICA_INVALIDA",
+                "rules": sorted({f.code for f in report.errors}), "reasons": [f.line() for f in report.errors],
+                "runggate": enabled,
+            })
+            raise PolicyError("La política no pasó la validación; RungGate no arranca.\n" + report.text())
         cfg, rules, sup_rules, model = load_config(tags_path, policy_path, full=True)
         self.tags = cfg["tags"]
         self.model = model
