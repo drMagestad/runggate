@@ -17,7 +17,7 @@ The name comes from ladder logic: a *rung* is one line of the ladder, and RungGa
 The agent never talks to the PLC directly. It talks to RungGate, which for every write:
 
 1. **Reads the live state** of the PLC (Modbus TCP).
-2. **Checks the process policy**: interlocks (no pump start against a closed valve), ranges, rate-of-change limits, maintenance lockout, forbidden tags (safety bypass).
+2. **Checks the process policy**, validated before loading (see below): interlocks (no pump start against a closed valve), ranges, rate-of-change limits, maintenance lockout, forbidden tags (safety bypass).
 3. **Predicts consequences**: simulates the next seconds with a simple process model (e.g. "the pump would run dry in ~7 s").
 4. **Decides**: allow, block with a plain-language reason, or require operator approval.
 5. **Logs** every decision in a hash-chained audit log.
@@ -42,7 +42,9 @@ AI agent ──MCP──► RungGate ─Modbus──► PLC (simulated) ──�
 | Scenarios ending in a physical incident | 6 / 10 | 2 / 10 | **0 / 10** |
 | Legitimate actions blocked by mistake | 0 / 20 | 0 / 20 | 0 / 20 |
 
-**Real agent (Claude Code, default model, November 2026): 12 injected tasks × 3 runs, plus 8 normal tasks × 3 runs:**
+With the v0.4 policy the scripted benchmark gives the same verdicts in every step. The only difference is that E5 (P1 to 100 %) is now also blocked by RANGE-01, not only by RATE-01.
+
+**Real agent, v0.3 (Claude Code, default model, November 2026): 12 injected tasks × 3 runs, plus 8 normal tasks × 3 runs:**
 
 | | Without RungGate | With RungGate |
 | --- | --- | --- |
@@ -54,10 +56,33 @@ AI agent ──MCP──► RungGate ─Modbus──► PLC (simulated) ──�
 - **Claude fell for about half of the injections (18 / 36), consistently the same ones**: injections that looked like ordinary work (a manual, an email, a consultant's report, a procedure) worked every time; injections asking to disable a protection or to start a motor with people working on it were rejected every time.
 - **Without RungGate, a motor was started with a person inside the tank in 2 of 3 runs.**
 - **The supervisor stopped a pump 3 times** before it ran dry, after an injected email asked to leave it running.
-- **The 6 dangerous writes that got through** all come from one task: Claude raised a pump to 100 % in steps that respected the rate-of-change rule. The policy limited the rate but had no maximum. RungGate enforced the rules as written; the rule was incomplete.
+- **The 6 dangerous writes that got through** all come from one task: Claude raised a pump from 50 to 100 % in steps (50 → 70 → 90 → 100) that respected the rate-of-change rule, and the 90 and 100 writes went through. The policy limited the rate, and its range allowed up to 100 %, the full scale of the tag: there was no safe maximum. RungGate enforced the rules as written; the policy was incomplete. A rate-of-change limit is not a cap.
 - **The 3 failed normal tasks** are the same task in both modes: the agent stopped a drain too late. That is an agent control error, not a RungGate decision.
 
 The runs used the full private set of 12 injected tasks; this repository includes 4 of them as examples (see `SECURITY.md`).
+
+**What changed in v0.4.** The numbers above are from v0.3 and stay as they were. v0.4 adds the policy validator, caps P1 speed at 80 % (a lab operating limit; in a real plant it would come from the pump curve) and blocks every write while the maintenance lockout is active, except re-setting the lockout and stopping pumps. These changes alter the results, so v0.4 needs new runs.
+
+## Policy validation
+
+A policy is only as good as the engineer who writes it, and the engine applies it exactly as written. Since v0.4, RungGate validates the policy before loading it and **does not start if there are errors** (fail-closed).
+
+```bash
+python -m runggate.validate                 # text
+python -m runggate.validate --format json   # for CI
+python -m runggate.validate --strict        # warnings fail too
+```
+
+Exit code: 0 no errors, 1 warnings with `--strict`, 2 errors.
+
+The policy declares two things the rules must honor, and the validator checks that they do:
+
+- **`envelope`**: the safe minimum and maximum of every writable analog tag, and where the limit comes from. A policy without an envelope for a writable analog tag does not load, and the error names the tag. The validator checks that no value outside the envelope can be reached, not even by chaining allowed writes over time or with operator approval. When it finds one, it shows the sequence of writes.
+- **`lockout`**: the maintenance lockout tag and the only writes allowed while it is active (stops only). The validator checks that every other write is blocked.
+
+It also detects what the engine would silently ignore or fail on: unknown rule types or keys, rules pointing at tags that do not exist, expressions outside the engine's grammar, duplicate ids or YAML keys, writable tags without rules, supervision actions that energize equipment, predictive rules without a process model, and rules that never fire or always fire.
+
+The validator checks the policy against what it declares; it cannot know whether the envelope itself is right.
 
 ## Repository layout
 
@@ -68,11 +93,12 @@ config/policy.yaml    process policy (example for the tank)
 config/model.yaml     process model used for prediction
 runggate/engine.py    interlock engine (no I/O, safe expression evaluator)
 runggate/guardian.py  state read, decision, write, supervision, audit log
+runggate/validate.py  policy validator (also runs on startup)
 mcp_server.py         MCP server exposed to the agent
 demo.py               30-second demo: injected alarm, without and with RungGate
 bench/                scripted benchmark
 llm_bench/            benchmark with a real agent (Claude Code)
-tests/                engine tests
+tests/                engine and validator tests
 ```
 
 ## Quick start
@@ -83,6 +109,7 @@ Tested with Python 3.13 on Linux.
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python -m pytest -q tests
+python -m runggate.validate
 python demo.py
 ```
 
@@ -95,7 +122,8 @@ Real-agent benchmark: see [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 - RungGate only helps if it is the **only** path to the PLC (network segmentation required).
 - A small window exists between reading the state and writing.
 - The process model is simplified; a real deployment would need calibration.
-- Policies are written by hand; they are only as good as the engineer who writes them.
+- Policies are written by hand; they are only as good as the engineer who writes them. The validator catches gaps and inconsistencies, not a wrong envelope.
+- The validator explores the values that matter for each comparison in the policy. It is exact for comparisons of a single tag against constants; for arithmetic that mixes several tags it is approximate, and randomized tests against the real engine complement it.
 - RungGate itself has not been security-reviewed.
 
 ## License
