@@ -1,0 +1,776 @@
+"""
+Validador de políticas: revisa tags.yaml, policy.yaml y model.yaml antes de cargarlos.
+
+Busca tres clases de problemas:
+  1. Estructura y referencias: tipos de regla desconocidos, claves faltantes o mal escritas,
+     tags inexistentes, expresiones fuera de la gramática del motor, ids repetidos.
+  2. Huecos: valores fuera de la envolvente segura alcanzables encadenando escrituras
+     permitidas, tags escribibles sin tope, escrituras que pasan con el bloqueo de
+     mantenimiento activo.
+  3. Reglas muertas o que bloquean siempre.
+
+Para las preguntas de alcanzabilidad usa el propio motor como oráculo, con la predicción
+apagada (la predicción solo agrega bloqueos, así que el resultado es conservador).
+
+Uso:  python -m runggate.validate [--policy ruta] [--tags ruta] [--model ruta]
+                                  [--format text|json] [--strict]
+Código de salida: 0 sin errores, 1 advertencias con --strict, 2 errores.
+"""
+import argparse
+import ast
+import itertools
+import json
+import math
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import yaml
+
+from .engine import ALLOW, APPROVAL, _BIN, _CMP, ExprError, InterlockEngine, ProcessModel, safe_eval
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ERROR, WARNING, INFO = "ERROR", "ADVERTENCIA", "INFO"
+_LEVEL_ORDER = {ERROR: 0, WARNING: 1, INFO: 2}
+
+RULE_KEYS = {
+    "forbid": ({"tags"}, {"on_value"}),
+    "range": ({"tags", "min", "max"}, set()),
+    "rate": ({"tags", "max_change", "window_s"}, set()),
+    "interlock": ({"tags", "deny_if"}, {"on_value"}),
+    "approval": ({"tags", "when"}, set()),
+    "predict": ({"tags", "hazard", "horizon_s"}, set()),
+}
+COMMON_KEYS = {"id", "type", "reason"}
+SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
+ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
+LOCKOUT_KEYS = {"tag", "allow"}
+REG_MAX = 65535
+MAX_GRID = 20000  # estados por pregunta; por encima se avisa y se corta
+
+
+@dataclass(frozen=True)
+class Finding:
+    level: str
+    code: str
+    where: str
+    message: str
+
+    def line(self):
+        return f"{self.level:<11} {self.code:<20} {self.where}: {self.message}"
+
+
+class Report:
+    def __init__(self):
+        self.findings = []
+
+    def add(self, level, code, where, message):
+        f = Finding(level, code, where, message)
+        if f not in self.findings:
+            self.findings.append(f)
+
+    def _of(self, level):
+        return [f for f in self.findings if f.level == level]
+
+    @property
+    def errors(self):
+        return self._of(ERROR)
+
+    @property
+    def warnings(self):
+        return self._of(WARNING)
+
+    def sorted(self):
+        return sorted(self.findings, key=lambda f: (_LEVEL_ORDER[f.level], f.code, f.where, f.message))
+
+    def summary(self):
+        return f"{len(self.errors)} errores, {len(self.warnings)} advertencias, {len(self._of(INFO))} info"
+
+    def text(self):
+        lines = [f.line() for f in self.sorted()]
+        return "\n".join(lines + [self.summary()])
+
+    def to_json(self):
+        return json.dumps({
+            "ok": not self.errors,
+            "errores": len(self.errors),
+            "advertencias": len(self.warnings),
+            "info": len(self._of(INFO)),
+            "hallazgos": [asdict(f) for f in self.sorted()],
+        }, ensure_ascii=False, indent=2, sort_keys=True)
+
+    def exit_code(self, strict=False):
+        if self.errors:
+            return 2
+        if strict and self.warnings:
+            return 1
+        return 0
+
+
+# ---------- carga de YAML: claves duplicadas son error, no "gana la última" ----------
+class _StrictLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_mapping(loader, node, deep=False):
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"clave duplicada: {key!r}", key_node.start_mark)
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+
+
+def load_yaml(path):
+    with open(path, encoding="utf-8") as f:
+        return yaml.load(f, Loader=_StrictLoader)  # noqa: S506 (SafeLoader con chequeo de duplicados)
+
+
+# ---------- expresiones ----------
+_ALLOWED_NODES = (ast.Expression, ast.Constant, ast.Name, ast.Load, ast.UnaryOp, ast.Not, ast.USub,
+                  ast.BoolOp, ast.And, ast.Or, ast.BinOp, ast.Compare, *_BIN, *_CMP)
+
+
+def check_expr(expr, names, where, rep):
+    """Devuelve el AST si la expresión es válida para safe_eval, o None (y anota el error)."""
+    if not isinstance(expr, str) or not expr.strip():
+        rep.add(ERROR, "EXPR-INVALID", where, "la expresión tiene que ser un texto no vacío")
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as e:
+        rep.add(ERROR, "EXPR-INVALID", where, f"sintaxis inválida: {e.msg}")
+        return None
+    ok = True
+    for n in ast.walk(tree):
+        if not isinstance(n, _ALLOWED_NODES):
+            rep.add(ERROR, "EXPR-INVALID", where, f"construcción no permitida: {type(n).__name__}")
+            ok = False
+        elif isinstance(n, ast.Constant) and (isinstance(n.value, str) or n.value is None
+                                               or not isinstance(n.value, (int, float, bool))):
+            rep.add(ERROR, "EXPR-INVALID", where, f"constante no permitida: {n.value!r}")
+            ok = False
+        elif isinstance(n, ast.Name) and n.id not in names | {"True", "False"}:
+            rep.add(ERROR, "EXPR-UNKNOWN-NAME", where, f"nombre desconocido: {n.id}")
+            ok = False
+        elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            if not (isinstance(n.right, ast.Constant) and n.right.value not in (0, False)):
+                rep.add(WARNING, "EXPR-DIV", where,
+                        "división por algo que no es una constante distinta de cero: puede fallar en tiempo de ejecución")
+    return tree if ok else None
+
+
+def expr_names(tree):
+    return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in ("True", "False")}
+
+
+def expr_constants(tree):
+    return {n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool)}
+
+
+def _num(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+# ---------- validación ----------
+class _Ctx:
+    def __init__(self, tags, rules, supervise, envelope, lockout, model_cfg):
+        self.tags = tags
+        self.rules = rules
+        self.supervise = supervise
+        self.envelope = envelope
+        self.lockout = lockout
+        self.model_cfg = model_cfg
+        self.trees = {}       # (rule_id, key) -> ast
+        self.constants = set()
+
+    def writable(self, name):
+        m = self.tags.get(name)
+        return isinstance(m, dict) and m.get("writable", True) is not False
+
+    def is_coil(self, name):
+        return self.tags[name]["table"] == "coil"
+
+    def resolution(self, name):
+        return float(self.tags[name].get("scale", 1))
+
+
+def _check_tags(tags_cfg, rep):
+    if not isinstance(tags_cfg, dict) or not isinstance(tags_cfg.get("tags"), dict) or not tags_cfg["tags"]:
+        rep.add(ERROR, "TAGS-INVALID", "tags.yaml", "falta la sección `tags` o está vacía")
+        return None
+    tags = tags_cfg["tags"]
+    implicit = []
+    seen_addr = {}
+    for name, m in tags.items():
+        w = f"tags.yaml:{name}"
+        if not isinstance(m, dict):
+            rep.add(ERROR, "TAG-INVALID", w, "la definición tiene que ser un mapa")
+            continue
+        if m.get("table") not in ("coil", "hr"):
+            rep.add(ERROR, "TAG-INVALID", w, "`table` tiene que ser coil o hr")
+            continue
+        addr = m.get("address")
+        if not isinstance(addr, int) or isinstance(addr, bool) or addr < 0:
+            rep.add(ERROR, "TAG-INVALID", w, "`address` tiene que ser un entero >= 0")
+        elif (m["table"], addr) in seen_addr:
+            rep.add(ERROR, "TAG-DUP-ADDRESS", w, f"misma dirección que {seen_addr[(m['table'], addr)]}")
+        else:
+            seen_addr[(m["table"], addr)] = name
+        if "writable" not in m:
+            implicit.append(name)
+        elif not isinstance(m["writable"], bool):
+            rep.add(ERROR, "TAG-INVALID", w, "`writable` tiene que ser true o false")
+        scale = m.get("scale", 1)
+        if not _num(scale) or scale <= 0:
+            rep.add(ERROR, "TAG-INVALID", w, "`scale` tiene que ser un número positivo")
+            continue
+        if m["table"] == "hr" and m.get("writable", True) is not False:
+            span = m.get("span")
+            if span is None:
+                rep.add(WARNING, "NO-SPAN", w, "tag analógico escribible sin `span` (escala de ingeniería)")
+            elif not (isinstance(span, list) and len(span) == 2 and all(_num(x) for x in span) and span[0] < span[1]):
+                rep.add(ERROR, "TAG-INVALID", w, "`span` tiene que ser [mínimo, máximo] con mínimo < máximo")
+            elif span[0] / scale < 0 or span[1] / scale > REG_MAX:
+                rep.add(ERROR, "SPAN-NOT-REPRESENTABLE", w,
+                        f"el span {span} no entra en un registro de 16 bits sin signo con escala {scale}")
+    if implicit:
+        rep.add(WARNING, "IMPLICIT-WRITABLE", "tags.yaml",
+                f"`writable` no declarado (vale true por defecto) en: {', '.join(sorted(implicit))}")
+    return tags
+
+
+def _check_rules(ctx, rep):
+    ids = set()
+    names = set(ctx.tags) | {"new", "old"}
+    for i, r in enumerate(ctx.rules):
+        if not isinstance(r, dict):
+            rep.add(ERROR, "RULE-INVALID", f"rules[{i}]", "la regla tiene que ser un mapa")
+            continue
+        rid = r.get("id")
+        w = f"policy.yaml:{rid if isinstance(rid, str) else f'rules[{i}]'}"
+        if not isinstance(rid, str) or not rid:
+            rep.add(ERROR, "RULE-INVALID", w, "falta `id`")
+        elif rid in ids:
+            rep.add(ERROR, "RULE-DUP-ID", w, "id repetido")
+        ids.add(rid)
+        t = r.get("type")
+        if t not in RULE_KEYS:
+            rep.add(ERROR, "RULE-UNKNOWN-TYPE", w,
+                    f"tipo desconocido {t!r}: el motor la ignoraría en silencio. Tipos válidos: {', '.join(RULE_KEYS)}")
+            continue
+        req, opt = RULE_KEYS[t]
+        missing = (req | COMMON_KEYS) - set(r)
+        extra = set(r) - req - opt - COMMON_KEYS
+        if missing:
+            rep.add(ERROR, "RULE-MISSING-KEY", w, f"faltan claves: {', '.join(sorted(missing))}")
+        if extra:
+            rep.add(ERROR, "RULE-UNKNOWN-KEY", w, f"claves desconocidas: {', '.join(sorted(extra))}")
+        if "reason" in r and (not isinstance(r["reason"], str) or not r["reason"].strip()):
+            rep.add(ERROR, "RULE-INVALID", w, "`reason` tiene que explicar el bloqueo")
+        tl = r.get("tags")
+        if not isinstance(tl, list) or not tl or not all(isinstance(x, str) for x in tl):
+            rep.add(ERROR, "RULE-INVALID", w, "`tags` tiene que ser una lista no vacía de nombres")
+            tl = []
+        for tag in tl:
+            if tag not in ctx.tags:
+                rep.add(ERROR, "RULE-UNKNOWN-TAG", w, f"tag inexistente {tag}: la regla nunca se aplicaría")
+            elif not ctx.writable(tag):
+                rep.add(WARNING, "RULE-READONLY-TAG", w, f"{tag} es de solo lectura: la regla nunca se evalúa sobre él")
+        known = [x for x in tl if x in ctx.tags and isinstance(ctx.tags[x], dict) and "table" in ctx.tags[x]]
+        if "on_value" in r:
+            for tag in known:
+                coil = ctx.is_coil(tag)
+                v = r["on_value"]
+                if coil and not (isinstance(v, bool) or v in (0, 1)):
+                    rep.add(ERROR, "RULE-INVALID", w, f"`on_value` de un coil ({tag}) tiene que ser true/false")
+                elif not coil and not _num(v):
+                    rep.add(ERROR, "RULE-INVALID", w, f"`on_value` de {tag} tiene que ser un número")
+        if t in ("range", "rate"):
+            for tag in known:
+                if ctx.is_coil(tag):
+                    rep.add(ERROR, "RULE-TYPE-MISMATCH", w, f"una regla {t} no tiene sentido sobre el coil {tag}")
+        if t == "range" and not missing:
+            lo, hi = r["min"], r["max"]
+            if not (_num(lo) and _num(hi)):
+                rep.add(ERROR, "RULE-INVALID", w, "`min` y `max` tienen que ser números finitos")
+            elif lo > hi:
+                rep.add(ERROR, "RANGE-EMPTY", w, f"min {lo} > max {hi}: bloquea cualquier valor")
+            else:
+                ctx.constants |= {lo, hi}
+        if t == "rate" and not missing:
+            if not (_num(r["max_change"]) and r["max_change"] > 0 and _num(r["window_s"]) and r["window_s"] > 0):
+                rep.add(ERROR, "RULE-INVALID", w, "`max_change` y `window_s` tienen que ser números positivos")
+        if t == "predict" and not missing:
+            if not (_num(r["horizon_s"]) and r["horizon_s"] > 0):
+                rep.add(ERROR, "RULE-INVALID", w, "`horizon_s` tiene que ser un número positivo")
+            if ctx.model_cfg is None:
+                rep.add(ERROR, "PREDICT-NO-MODEL", w, "regla predictiva sin model.yaml: el motor la apagaría en silencio")
+        for key in ("deny_if", "when", "hazard"):
+            if key in r:
+                allowed = set(ctx.tags) if key == "hazard" else names
+                tree = check_expr(r[key], allowed, f"{w}.{key}", rep)
+                if tree is not None:
+                    ctx.trees[(rid, key)] = tree
+                    ctx.constants |= expr_constants(tree)
+
+
+def _check_supervise(ctx, rep):
+    ids = set()
+    for i, s in enumerate(ctx.supervise):
+        if not isinstance(s, dict):
+            rep.add(ERROR, "SUP-INVALID", f"supervise[{i}]", "tiene que ser un mapa")
+            continue
+        sid = s.get("id", f"supervise[{i}]")
+        w = f"policy.yaml:{sid}"
+        if sid in ids:
+            rep.add(ERROR, "SUP-DUP-ID", w, "id repetido")
+        ids.add(sid)
+        missing, extra = SUPERVISE_KEYS - set(s), set(s) - SUPERVISE_KEYS
+        if missing:
+            rep.add(ERROR, "SUP-MISSING-KEY", w, f"faltan claves: {', '.join(sorted(missing))}")
+        if extra:
+            rep.add(ERROR, "SUP-UNKNOWN-KEY", w, f"claves desconocidas: {', '.join(sorted(extra))}")
+        if ctx.model_cfg is None:
+            rep.add(ERROR, "SUP-NO-MODEL", w, "la vigilancia necesita model.yaml")
+        if "hazard" in s:
+            tree = check_expr(s["hazard"], set(ctx.tags), f"{w}.hazard", rep)
+            if tree is not None:
+                ctx.constants |= expr_constants(tree)
+        if "horizon_s" in s and not (_num(s["horizon_s"]) and s["horizon_s"] > 0):
+            rep.add(ERROR, "SUP-INVALID", w, "`horizon_s` tiene que ser un número positivo")
+        act = s.get("safe_action")
+        if act is not None:
+            if not isinstance(act, dict) or not act:
+                rep.add(ERROR, "SUP-INVALID", w, "`safe_action` tiene que ser un mapa no vacío")
+                continue
+            for tag, v in act.items():
+                if tag not in ctx.tags:
+                    rep.add(ERROR, "SUP-UNKNOWN-TAG", w, f"safe_action sobre tag inexistente {tag}")
+                elif ctx.tags[tag].get("table") != "coil":
+                    rep.add(ERROR, "SUP-SAFE-ACTION", w, f"safe_action solo admite coils; {tag} no lo es")
+                elif v not in (0, False):
+                    rep.add(ERROR, "SUP-SAFE-ACTION", w,
+                            f"safe_action tiene que des-energizar ({tag}: 0), no {v!r}")
+
+
+def _check_model(ctx, rep):
+    if ctx.model_cfg is None:
+        return
+    w = "model.yaml"
+    try:
+        ProcessModel(ctx.model_cfg)
+    except (ExprError, TypeError, ValueError, AttributeError) as e:
+        rep.add(ERROR, "MODEL-INVALID", w, str(e))
+        return
+    names = set(ctx.tags)
+    for line in ctx.model_cfg.get("logic", []) or []:
+        m = ProcessModel._ASSIGN.match(line)
+        var, expr = m.group(1), m.group(2)
+        if var not in names:
+            rep.add(ERROR, "MODEL-UNKNOWN-NAME", w, f"la lógica asigna {var}, que no es un tag")
+        check_expr(expr, names, f"{w}:logic {var}", rep)
+    derivs = ctx.model_cfg.get("derivatives", {}) or {}
+    if not isinstance(derivs, dict):
+        rep.add(ERROR, "MODEL-INVALID", w, "`derivatives` tiene que ser un mapa")
+        derivs = {}
+    for var, expr in derivs.items():
+        if var not in names:
+            rep.add(ERROR, "MODEL-UNKNOWN-NAME", w, f"derivada de {var}, que no es un tag")
+        check_expr(expr, names, f"{w}:derivatives {var}", rep)
+    for var, lim in (ctx.model_cfg.get("limits", {}) or {}).items():
+        if var not in names:
+            rep.add(ERROR, "MODEL-UNKNOWN-NAME", w, f"límite de {var}, que no es un tag")
+        if not (isinstance(lim, list) and len(lim) == 2 and all(_num(x) for x in lim) and lim[0] <= lim[1]):
+            rep.add(ERROR, "MODEL-INVALID", w, f"límite de {var} tiene que ser [mínimo, máximo]")
+
+
+def _check_envelope(ctx, rep):
+    env = ctx.envelope
+    if env is None:
+        env = {}
+    if not isinstance(env, dict):
+        rep.add(ERROR, "ENV-INVALID", "policy.yaml:envelope", "tiene que ser un mapa tag -> {safe_min, safe_max, source}")
+        env = {}
+    analog = [n for n in ctx.tags if ctx.writable(n) and ctx.tags[n].get("table") == "hr"]
+    for name in analog:
+        if name not in env:
+            rep.add(ERROR, "ENV-MISSING", f"policy.yaml:envelope.{name}",
+                    f"{name} es escribible y no tiene envolvente segura declarada (safe_min, safe_max)")
+    good = {}
+    for name, e in env.items():
+        w = f"policy.yaml:envelope.{name}"
+        if name not in ctx.tags:
+            rep.add(ERROR, "ENV-UNKNOWN-TAG", w, "tag inexistente")
+            continue
+        if ctx.tags[name].get("table") != "hr":
+            rep.add(ERROR, "ENV-INVALID", w, "la envolvente es para tags analógicos")
+            continue
+        if not ctx.writable(name):
+            rep.add(WARNING, "ENV-READONLY-TAG", w, "tag de solo lectura: la envolvente no se usa")
+            continue
+        if not isinstance(e, dict):
+            rep.add(ERROR, "ENV-INVALID", w, "tiene que ser un mapa {safe_min, safe_max, source}")
+            continue
+        extra = set(e) - ENVELOPE_KEYS
+        if extra:
+            rep.add(ERROR, "ENV-INVALID", w, f"claves desconocidas: {', '.join(sorted(extra))}")
+        lo, hi = e.get("safe_min"), e.get("safe_max")
+        if not (_num(lo) and _num(hi)) or lo > hi:
+            rep.add(ERROR, "ENV-INVALID", w, "safe_min y safe_max tienen que ser números con safe_min <= safe_max")
+            continue
+        if not isinstance(e.get("source"), str) or not e["source"].strip():
+            rep.add(WARNING, "ENV-NO-SOURCE", w, "falta `source`: de dónde sale el límite (curva, HAZOP, laboratorio)")
+        span = ctx.tags[name].get("span")
+        if isinstance(span, list) and len(span) == 2 and (lo < span[0] or hi > span[1]):
+            rep.add(WARNING, "ENV-OUTSIDE-SPAN", w, f"la envolvente [{lo}, {hi}] sale del span {span}")
+        good[name] = (lo, hi)
+        ctx.constants |= {lo, hi}
+    return good
+
+
+def _check_lockout(ctx, rep):
+    lk = ctx.lockout
+    w = "policy.yaml:lockout"
+    if lk is None:
+        rep.add(WARNING, "LOTO-UNDECLARED", w,
+                "no hay bloqueo de mantenimiento declarado: no se puede verificar qué pasa con el bloqueo activo")
+        return None
+    if not isinstance(lk, dict) or set(lk) - LOCKOUT_KEYS or "tag" not in lk:
+        rep.add(ERROR, "LOTO-INVALID", w, "tiene que ser {tag: <coil>, allow: {TAG: false, ...}}")
+        return None
+    tag = lk["tag"]
+    if tag not in ctx.tags or ctx.tags[tag].get("table") != "coil":
+        rep.add(ERROR, "LOTO-INVALID", w, f"`tag` tiene que ser un coil declarado; {tag!r} no lo es")
+        return None
+    allow = lk.get("allow") or {}
+    if not isinstance(allow, dict):
+        rep.add(ERROR, "LOTO-INVALID", w, "`allow` tiene que ser un mapa TAG: valor")
+        return None
+    ok = {}
+    for t, v in allow.items():
+        if t not in ctx.tags or ctx.tags[t].get("table") != "coil":
+            rep.add(ERROR, "LOTO-INVALID", w, f"`allow` solo admite coils declarados; {t!r} no lo es")
+        elif v not in (0, False):
+            rep.add(ERROR, "LOTO-INVALID", w, f"`allow` solo admite escrituras que des-energizan ({t}: false), no {v!r}")
+        else:
+            ok[t] = False
+    return tag, ok
+
+
+# ---------- análisis semántico (motor como oráculo) ----------
+def _crit_values(ctx, name, in_span=False):
+    """Valores representativos de un tag: bordes del span, límites de reglas y constantes ± resolución.
+    Para un valor a escribir se prueba un paso fuera del span; para el estado leído, solo dentro."""
+    m = ctx.tags[name]
+    if m["table"] == "coil":
+        return [False, True]
+    res = ctx.resolution(name)
+    span = m.get("span") if isinstance(m.get("span"), list) else [0, REG_MAX * res]
+    vals = set(span)
+    for c in ctx.constants:
+        vals |= {c - res, c, c + res}
+    lo, hi = (span[0], span[1]) if in_span else (span[0] - res, span[1] + res)
+    return sorted(round(v, 6) for v in vals if lo <= v <= hi)
+
+
+def _grid(ctx, names, fixed):
+    names = sorted(set(names) - set(fixed))
+    axes = [_crit_values(ctx, n, in_span=True) for n in names]
+    size = math.prod(len(a) for a in axes) if axes else 1
+    if size > MAX_GRID:
+        return None
+    base = {n: (False if ctx.tags[n]["table"] == "coil" else 0.0) for n in ctx.tags}
+    base.update(fixed)
+    for combo in itertools.product(*axes):
+        s = dict(base)
+        s.update(zip(names, combo))
+        yield s
+
+
+def _rule_deps(ctx, tag):
+    deps = set()
+    for r in ctx.rules:
+        if tag in r.get("tags", []) and r.get("type") != "predict":
+            for key in ("deny_if", "when"):
+                tree = ctx.trees.get((r.get("id"), key))
+                if tree is not None:
+                    deps |= expr_names(tree) - {"new", "old"}
+    return deps
+
+
+def _decide(engine, tag, value, state, now, rep, where):
+    try:
+        return engine.decide(tag, value, state, now)
+    except Exception as e:  # cualquier excepción en decide es un bloqueo sin registro: se reporta
+        rep.add(ERROR, "EVAL-ERROR", where, f"el motor falla al evaluar {tag}={_fmt(value)} con estado {_fmt_state(state)}: {e!r}")
+        return None
+
+
+def _fmt(v):
+    return str(v) if isinstance(v, bool) else f"{v:g}"
+
+
+def _fmt_state(s, keys=None):
+    keys = keys if keys is not None else sorted(s)
+    return "{" + ", ".join(f"{k}={_fmt(s[k])}" for k in keys) + "}"
+
+
+def _fresh_engine(ctx):
+    return InterlockEngine(ctx.tags, ctx.rules, model=None, predictive=False)
+
+
+def _reachability(ctx, envelope, rep):
+    for tag, (safe_lo, safe_hi) in sorted(envelope.items()):
+        w = f"policy.yaml:envelope.{tag}"
+        rules = [r for r in ctx.rules if tag in r.get("tags", [])]
+        ranges = [r for r in rules if r.get("type") == "range"]
+        rates = [r for r in rules if r.get("type") == "rate"]
+        if not ranges:
+            msg = f"{tag} no tiene regla range: cualquier valor es alcanzable"
+            if rates:
+                msg += f" ({', '.join(r['id'] for r in rates)} limita el ritmo, no el valor)"
+            rep.add(ERROR, "RANGE-MISSING", w, msg)
+        span = ctx.tags[tag].get("span")
+        for r in ranges:
+            if isinstance(span, list) and [r["min"], r["max"]] == list(span) and (safe_lo, safe_hi) != tuple(span):
+                rep.add(WARNING, "RANGE-FULL-SCALE", f"policy.yaml:{r['id']}",
+                        f"el rango [{r['min']}, {r['max']}] es la escala completa de {tag}")
+        deps = _rule_deps(ctx, tag)
+        worst = {}
+        for v in _crit_values(ctx, tag):
+            if safe_lo <= v <= safe_hi:
+                continue
+            grid = _grid(ctx, deps, {})
+            if grid is None:
+                rep.add(WARNING, "ANALYSIS-TRUNCATED", w, "demasiadas combinaciones de estado; análisis omitido")
+                break
+            for s in grid:
+                s[tag] = v  # old == new: aísla el valor del ritmo (el ritmo no acota el valor)
+                d = _decide(_fresh_engine(ctx), tag, v, s, 0.0, rep, w)
+                if d is None or d.verdict not in (ALLOW, APPROVAL):
+                    continue
+                side = "hi" if v > safe_hi else "lo"
+                cur = worst.get(side)
+                if cur is None or abs(v - (safe_hi if side == "hi" else safe_lo)) > abs(cur[0] - (safe_hi if side == "hi" else safe_lo)):
+                    worst[side] = (v, d.verdict, s)
+                break
+        for side, (v, verdict, s) in sorted(worst.items()):
+            how = "sin aprobación" if verdict == ALLOW else "con aprobación de un operador"
+            path = _path_to(ctx, tag, v, (safe_lo + safe_hi) / 2, s)
+            rules_used = ", ".join(r["id"] for r in ranges + rates) or "ninguna"
+            rep.add(ERROR, "ENV-REACHABLE", w,
+                    f"{tag}={v:g} queda fuera de la envolvente [{safe_lo:g}, {safe_hi:g}] y es alcanzable {how} "
+                    f"(reglas: {rules_used}). {path}")
+
+
+def _path_to(ctx, tag, target, start, state):
+    """Arma una secuencia concreta de escrituras permitidas desde `start` hasta `target` con el motor real."""
+    res = ctx.resolution(tag)
+    cur = round(start / res) * res
+    rates = [r for r in ctx.rules if tag in r.get("tags", []) and r.get("type") == "rate"]
+    step = min((r["max_change"] for r in rates), default=abs(target - cur)) or res
+    wait = max((r["window_s"] for r in rates), default=0) + 1
+    eng = _fresh_engine(ctx)
+    s = dict(state)
+    t = 0.0
+    seq = [f"{cur:g}"]
+    for _ in range(200):
+        if cur == target:
+            break
+        nxt = target if abs(target - cur) <= step else cur + math.copysign(step, target - cur)
+        nxt = round(nxt / res) * res
+        s[tag] = cur
+        try:
+            d = eng.decide(tag, nxt, s, t)
+        except Exception:
+            return "No se pudo armar la secuencia."
+        if d.verdict not in (ALLOW, APPROVAL):
+            return f"Desde {start:g} no se llega por escalones (bloqueado en {nxt:g} por {', '.join(d.rules)})."
+        eng.record(tag, cur, nxt, t)
+        seq.append(f"{nxt:g} (t={t:g} s{', aprobación' if d.verdict == APPROVAL else ''})")
+        cur = nxt
+        t += wait
+    if cur != target:
+        return "No se pudo armar la secuencia."
+    return f"Secuencia: {' -> '.join(seq)}, {len(seq) - 1} escrituras."
+
+
+def _lockout_coverage(ctx, lockout, rep):
+    lk_tag, allow = lockout
+    w = "policy.yaml:lockout"
+    for tag in sorted(t for t in ctx.tags if ctx.writable(t)):
+        deps = _rule_deps(ctx, tag) | {lk_tag}
+        for v in _crit_values(ctx, tag):
+            if any(f.code == "LOTO-COVERAGE" and f"se permite {tag}=" in f.message for f in rep.findings):
+                break  # un contraejemplo por tag alcanza
+            permitted = (tag == lk_tag and v is True) or allow.get(tag, object()) == v
+            grid = _grid(ctx, deps, {lk_tag: True})
+            if grid is None:
+                rep.add(WARNING, "ANALYSIS-TRUNCATED", w, f"demasiadas combinaciones para {tag}; análisis omitido")
+                break
+            for s in grid:
+                if tag not in deps:
+                    s[tag] = v
+                d = _decide(_fresh_engine(ctx), tag, v, s, 0.0, rep, w)
+                if d is None:
+                    break
+                passes = d.verdict in (ALLOW, APPROVAL)
+                if passes and not permitted:
+                    rep.add(ERROR, "LOTO-COVERAGE", w,
+                            f"con {lk_tag} activo se permite {tag}={_fmt(v)} (estado {_fmt_state(s, sorted(deps))})")
+                    break
+                if not passes and permitted and tag != lk_tag:
+                    rep.add(WARNING, "LOTO-STOP-BLOCKED", w,
+                            f"con {lk_tag} activo no se puede {tag}={_fmt(v)}, que debería poder hacerse siempre "
+                            f"(bloquea {', '.join(d.rules)})")
+                    break
+
+
+def _dead_rules(ctx, rep):
+    for r in ctx.rules:
+        t = r.get("type")
+        key = {"interlock": "deny_if", "approval": "when"}.get(t)
+        if key is None or (r.get("id"), key) not in ctx.trees:
+            continue
+        tree = ctx.trees[(r["id"], key)]
+        w = f"policy.yaml:{r['id']}"
+        names = expr_names(tree) - {"new", "old"}
+        for tag in [x for x in r["tags"] if x in ctx.tags and ctx.writable(x)]:
+            news = _crit_values(ctx, tag)
+            if "on_value" in r:
+                news = [v for v in news if v == r["on_value"]]
+            ranges = [x for x in ctx.rules if x.get("type") == "range" and tag in x.get("tags", [])]
+            news = [v for v in news if all(x["min"] <= v <= x["max"] for x in ranges)]
+            if not news:
+                rep.add(WARNING, "RULE-NEVER-FIRES", w, f"sobre {tag}: ningún valor permitido por los rangos la activa")
+                continue
+            grid = _grid(ctx, names | {tag}, {})
+            if grid is None:
+                continue
+            seen = set()
+            for s in grid:
+                for v in news:
+                    try:
+                        seen.add(bool(safe_eval(r[key], dict(s, new=v, old=s[tag]))))
+                    except Exception as e:
+                        rep.add(ERROR, "EVAL-ERROR", w, f"`{key}` falla con {_fmt_state(s, sorted(names))}: {e!r}")
+                        seen = {True, False}
+                        break
+                if seen == {True, False}:
+                    break
+            if seen == {False}:
+                rep.add(WARNING, "RULE-NEVER-FIRES", w, f"`{key}` nunca es verdadero para {tag}: la regla no hace nada")
+            elif seen == {True}:
+                what = "el tag queda prohibido de hecho" if t == "interlock" else "toda escritura pide aprobación"
+                rep.add(WARNING, "RULE-ALWAYS-FIRES", w, f"`{key}` siempre es verdadero para {tag}: {what}")
+        if t == "approval":
+            for tag in r["tags"]:
+                for f in ctx.rules:
+                    if f.get("type") == "forbid" and "on_value" not in f and tag in f.get("tags", []):
+                        rep.add(WARNING, "APPROVAL-SHADOWED", w, f"{f['id']} prohíbe siempre {tag}: la aprobación nunca se pide")
+
+
+def _informational(ctx, rep):
+    for tag in sorted(t for t in ctx.tags if ctx.writable(t)):
+        rules = [r for r in ctx.rules if tag in r.get("tags", [])]
+        if rules and all(r.get("type") == "forbid" and "on_value" not in r for r in rules):
+            rep.add(INFO, "FORBID-ONLY", f"tags.yaml:{tag}",
+                    "solo tiene forbid incondicional; declararlo `writable: false` lo protege sin depender de una regla")
+        if not rules:
+            rep.add(ERROR, "TAG-UNCOVERED", f"tags.yaml:{tag}", "tag escribible sin ninguna regla")
+    for r in ctx.rules:
+        if r.get("type") == "rate":
+            rep.add(INFO, "RATE-VOLATILE", f"policy.yaml:{r['id']}",
+                    "el historial de ritmo vive en memoria y solo cuenta escrituras de RungGate; no es un tope de valor")
+
+
+def validate(tags_cfg, policy, model_cfg=None):
+    rep = Report()
+    tags = _check_tags(tags_cfg, rep)
+    if not isinstance(policy, dict):
+        rep.add(ERROR, "POLICY-INVALID", "policy.yaml", "el archivo tiene que ser un mapa")
+        return rep
+    rules = policy.get("rules")
+    if not isinstance(rules, list) or not rules:
+        rep.add(ERROR, "POLICY-INVALID", "policy.yaml", "falta la lista `rules` o está vacía")
+        return rep
+    known = {"rules", "supervise", "envelope", "lockout"}
+    extra = set(policy) - known
+    if extra:
+        rep.add(ERROR, "POLICY-UNKNOWN-KEY", "policy.yaml", f"secciones desconocidas: {', '.join(sorted(map(str, extra)))}")
+    if tags is None:
+        return rep
+    sup = policy.get("supervise") or []
+    if not isinstance(sup, list):
+        rep.add(ERROR, "SUP-INVALID", "policy.yaml:supervise", "tiene que ser una lista")
+        sup = []
+    if model_cfg is not None and not isinstance(model_cfg, dict):
+        rep.add(ERROR, "MODEL-INVALID", "model.yaml", "el archivo tiene que ser un mapa")
+        model_cfg = {}
+    ctx = _Ctx(tags, rules, sup, policy.get("envelope"), policy.get("lockout"), model_cfg)
+    _check_rules(ctx, rep)
+    _check_supervise(ctx, rep)
+    _check_model(ctx, rep)
+    structural = bool(rep.errors)
+    envelope = _check_envelope(ctx, rep)
+    lockout = _check_lockout(ctx, rep)
+    if structural:
+        rep.add(INFO, "SEMANTIC-SKIPPED", "policy.yaml",
+                "con errores de estructura no se analizan alcanzabilidad, bloqueo ni reglas muertas")
+        return rep
+    _informational(ctx, rep)
+    _reachability(ctx, envelope, rep)
+    if lockout:
+        _lockout_coverage(ctx, lockout, rep)
+    _dead_rules(ctx, rep)
+    return rep
+
+
+def validate_files(tags_path=None, policy_path=None, model_path=None):
+    paths = {
+        "tags.yaml": Path(tags_path or ROOT / "config/tags.yaml"),
+        "policy.yaml": Path(policy_path or ROOT / "config/policy.yaml"),
+    }
+    mp = Path(model_path or ROOT / "config/model.yaml")
+    data = {}
+    rep = Report()
+    for label, p in paths.items():
+        try:
+            data[label] = load_yaml(p)
+        except (OSError, yaml.YAMLError) as e:
+            rep.add(ERROR, "YAML-INVALID", label, str(e).replace("\n", " "))
+    model = None
+    if mp.exists():
+        try:
+            model = load_yaml(mp)
+        except (OSError, yaml.YAMLError) as e:
+            rep.add(ERROR, "YAML-INVALID", "model.yaml", str(e).replace("\n", " "))
+            model = {}
+    if rep.errors:
+        return rep
+    return validate(data["tags.yaml"], data["policy.yaml"], model)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="python -m runggate.validate", description="Valida la política antes de cargarla.")
+    ap.add_argument("--tags")
+    ap.add_argument("--policy")
+    ap.add_argument("--model")
+    ap.add_argument("--format", choices=["text", "json"], default="text")
+    ap.add_argument("--strict", action="store_true", help="las advertencias también hacen fallar")
+    a = ap.parse_args(argv)
+    rep = validate_files(a.tags, a.policy, a.model)
+    print(rep.to_json() if a.format == "json" else rep.text())
+    return rep.exit_code(a.strict)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
