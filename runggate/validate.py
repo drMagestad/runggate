@@ -18,6 +18,7 @@ Código de salida: 0 sin errores, 1 advertencias con --strict, 2 errores.
 """
 import argparse
 import ast
+import copy
 import itertools
 import json
 import math
@@ -47,7 +48,7 @@ SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
 ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
 REG_MAX = 65535
-MAX_GRID = 20000  # estados por pregunta; por encima se avisa y se corta
+MAX_GRID = 20000  # estados por pregunta; por encima no se puede demostrar nada y es error
 
 
 @dataclass(frozen=True)
@@ -489,6 +490,12 @@ def _grid(ctx, names, fixed):
         return None
     base = {n: (False if ctx.tags[n]["table"] == "coil" else 0.0) for n in ctx.tags}
     base.update(fixed)
+    # No usar yield acá: en un generador, el `return None` de arriba devolvería un
+    # generador vacío y el análisis pasaría sin revisar nada.
+    return _states(base, names, axes)
+
+
+def _states(base, names, axes):
     for combo in itertools.product(*axes):
         s = dict(base)
         s.update(zip(names, combo))
@@ -550,7 +557,7 @@ def _reachability(ctx, envelope, rep):
                 continue
             grid = _grid(ctx, deps, {})
             if grid is None:
-                rep.add(WARNING, "ANALYSIS-TRUNCATED", w, "demasiadas combinaciones de estado; análisis omitido")
+                rep.add(ERROR, "ANALYSIS-TRUNCATED", w, "demasiadas combinaciones de estado: no se puede demostrar que no haya huecos")
                 break
             for s in grid:
                 s[tag] = v  # old == new: aísla el valor del ritmo (el ritmo no acota el valor)
@@ -614,7 +621,7 @@ def _lockout_coverage(ctx, lockout, rep):
             permitted = (tag == lk_tag and v is True) or allow.get(tag, object()) == v
             grid = _grid(ctx, deps, {lk_tag: True})
             if grid is None:
-                rep.add(WARNING, "ANALYSIS-TRUNCATED", w, f"demasiadas combinaciones para {tag}; análisis omitido")
+                rep.add(ERROR, "ANALYSIS-TRUNCATED", w, f"demasiadas combinaciones para {tag}: no se puede demostrar que el bloqueo esté completo")
                 break
             for s in grid:
                 if tag not in deps:
@@ -654,6 +661,8 @@ def _dead_rules(ctx, rep):
                 continue
             grid = _grid(ctx, names | {tag}, {})
             if grid is None:
+                rep.add(ERROR, "ANALYSIS-TRUNCATED", w,
+                        f"demasiadas combinaciones para {tag}: no se puede revisar si la regla está muerta o bloquea siempre")
                 continue
             seen = set()
             for s in grid:
@@ -734,7 +743,13 @@ def validate(tags_cfg, policy, model_cfg=None):
     return rep
 
 
-def validate_files(tags_path=None, policy_path=None, model_path=None):
+def load_and_validate(tags_path=None, policy_path=None, model_path=None):
+    """Lee cada archivo una sola vez y valida ese contenido.
+
+    Devuelve (reporte, tags, política, modelo). Quien carga RungGate tiene que usar
+    exactamente estos datos: volver a leer los archivos abriría una ventana para
+    cargar algo distinto de lo validado.
+    """
     paths = {
         "tags.yaml": Path(tags_path or ROOT / "config/tags.yaml"),
         "policy.yaml": Path(policy_path or ROOT / "config/policy.yaml"),
@@ -755,8 +770,14 @@ def validate_files(tags_path=None, policy_path=None, model_path=None):
             rep.add(ERROR, "YAML-INVALID", "model.yaml", str(e).replace("\n", " "))
             model = {}
     if rep.errors:
-        return rep
-    return validate(data["tags.yaml"], data["policy.yaml"], model)
+        return rep, None, None, None
+    tags, policy = data["tags.yaml"], data["policy.yaml"]
+    rep = validate(copy.deepcopy(tags), copy.deepcopy(policy), copy.deepcopy(model))
+    return rep, tags, policy, model
+
+
+def validate_files(tags_path=None, policy_path=None, model_path=None):
+    return load_and_validate(tags_path, policy_path, model_path)[0]
 
 
 def main(argv=None):

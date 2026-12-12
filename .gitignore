@@ -5,3 +5,11 @@ __pycache__/
 audit*.jsonl
 results/
 llm_bench/resultados/
+.env
+.env.*
+!.env.example
+*.log
+capturas/
+screenshots/
+*.local.yaml
+llm_bench/tareas.privado.yaml

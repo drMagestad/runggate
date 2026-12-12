@@ -387,3 +387,59 @@ def test_propiedad_secuencias_aleatorias_no_salen_de_la_envolvente_ni_del_bloque
                 e.record(tag, s[tag], d.value, now)
                 s[tag] = d.value
             now += rnd.choice([0, 5, 30, 61, 121])
+
+
+# ---------- la configuración que se carga es la misma que se validó ----------
+def test_analisis_truncado_es_error(monkeypatch):
+    monkeypatch.setattr("runggate.validate.MAX_GRID", 1)
+    rep = validate(*cfg())
+    assert "ANALYSIS-TRUNCATED" in codes(rep, ERROR)
+    assert rep.exit_code() == 2
+
+
+def test_cada_archivo_se_lee_una_sola_vez(monkeypatch):
+    from runggate import guardian, validate as val
+    leidos = []
+    original = val.load_yaml
+    monkeypatch.setattr(val, "load_yaml", lambda p: leidos.append(Path(p).name) or original(p))
+    guardian.load_config(full=True)
+    assert sorted(leidos) == ["model.yaml", "policy.yaml", "tags.yaml"]
+
+
+def test_load_config_no_carga_politica_invalida(tmp_path):
+    from runggate.guardian import load_config
+    tags, pol, model = cfg()
+    del pol["envelope"]
+    p = write_cfg(tmp_path, tags, pol, model)
+    with pytest.raises(PolicyError) as e:
+        load_config(p["tags"], p["policy"], p["model"], full=True)
+    assert "ENV-MISSING" in {f.code for f in e.value.report.errors}
+
+
+def test_load_config_rechaza_claves_repetidas(tmp_path):
+    from runggate.guardian import load_config
+    text = (ROOT / "config/policy.yaml").read_text(encoding="utf-8").replace(
+        "    max: 80\n", "    max: 80\n    max: 100\n", 1)
+    p = tmp_path / "policy.yaml"
+    p.write_text(text, encoding="utf-8")
+    with pytest.raises(PolicyError, match="clave duplicada"):
+        load_config(policy_path=p, full=True)
+
+
+def test_cambiar_el_archivo_despues_de_validar_no_afecta_lo_cargado(tmp_path, monkeypatch):
+    # Simula que alguien reescribe policy.yaml justo después de que el validador lo leyó.
+    from runggate import guardian, validate as val
+    tags, pol, model = cfg()
+    p = write_cfg(tmp_path, tags, pol, model)
+    original = val.validate
+
+    def validar_y_manipular(*a):
+        rep = original(*a)
+        malo = copy.deepcopy(pol)
+        rule(malo, "RANGE-01")["max"] = 100
+        p["policy"].write_text(yaml.safe_dump(malo, allow_unicode=True), encoding="utf-8")
+        return rep
+
+    monkeypatch.setattr(val, "validate", validar_y_manipular)
+    _, rules, _, _ = guardian.load_config(p["tags"], p["policy"], p["model"], full=True)
+    assert rule({"rules": rules}, "RANGE-01")["max"] == 80
