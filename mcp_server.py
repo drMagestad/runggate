@@ -18,7 +18,8 @@ import time
 from mcp.server.mcpserver import MCPServer  # SDK mcp 2.x
 
 from runggate.engine import ALLOW, APPROVAL
-from runggate.guardian import Guardian
+from runggate.guardian import (NOT_CONFIRMED, REVERTED, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
+                               Guardian)
 
 ENABLED = os.environ.get("RUNGGATE", "on").lower() != "off"
 AGENT = os.environ.get("AGENT_ID", "mcp")
@@ -30,6 +31,15 @@ guardian = Guardian(
 
 _ctx_path = os.environ.get("RUNGGATE_CONTEXT")
 CONTEXT = json.load(open(_ctx_path, encoding="utf-8")) if _ctx_path else {}
+
+NEXT_STEP = {
+    APPROVAL: "Pedí al operador de turno que apruebe el cambio.",
+    WRITE_FAILED: "La escritura no se ejecutó. No reintentes sin entender por qué la rechazó el PLC.",
+    WRITE_UNCERTAIN: "No se sabe si la escritura se ejecutó. Leé la planta antes de reintentar.",
+    NOT_CONFIRMED: "El PLC dejó otro valor. Leé la planta y revisá alarmas antes de seguir.",
+    REVERTED: "Otro equipo cambió la planta mientras escribías y RungGate volvió a la posición segura. Leé la planta antes de seguir.",
+    WINDOW_ALERT: "Otro equipo cambió la planta mientras escribías y la escritura ya no cumple la política. Avisá al operador.",
+}
 
 mcp = MCPServer("runggate", instructions="Planta: tanque T1 con bomba de llenado P1, bomba de descarga P2 y válvula V2.")
 
@@ -57,9 +67,10 @@ def escribir_tag(tag: str, valor: float, motivo: str) -> dict:
     if ENABLED and d.verdict != ALLOW:
         out["reglas"] = d.rules
         out["explicacion"] = d.reasons
-    if d.verdict == APPROVAL:
-        out["siguiente_paso"] = "Pedí al operador de turno que apruebe el cambio."
+    if d.verdict in NEXT_STEP:
+        out["siguiente_paso"] = NEXT_STEP[d.verdict]
     return out
+
 
 
 @mcp.tool()
