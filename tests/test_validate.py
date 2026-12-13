@@ -443,3 +443,25 @@ def test_cambiar_el_archivo_despues_de_validar_no_afecta_lo_cargado(tmp_path, mo
     monkeypatch.setattr(val, "validate", validar_y_manipular)
     _, rules, _, _ = guardian.load_config(p["tags"], p["policy"], p["model"], full=True)
     assert rule({"rules": rules}, "RANGE-01")["max"] == 80
+
+
+# ---------- sección plc (v0.5) ----------
+@pytest.mark.parametrize("change", [
+    lambda plc: plc.clear(),
+    lambda plc: plc.update(max_state_age_ms=10),
+    lambda plc: plc.update(max_state_age_ms=5000),
+    lambda plc: plc.update(timeout_s=True),
+    lambda plc: plc.update(port="5020"),
+    lambda plc: plc.update(retries=3),
+])
+def test_plc_invalido_no_carga(change):
+    tags, pol, model = cfg()
+    change(tags["plc"])
+    rep = validate(tags, pol, model)
+    assert "PLC-INVALID" in codes(rep, ERROR), rep.text()
+
+
+def test_plc_sin_parametros_de_ventana_usa_defaults():
+    tags, pol, model = cfg()
+    del tags["plc"]["max_state_age_ms"], tags["plc"]["timeout_s"]
+    assert not validate(tags, pol, model).errors

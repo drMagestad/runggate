@@ -5,6 +5,11 @@
 plc:
   host: 127.0.0.1
   port: 5020
+  # Si pasa más que esto entre leer el estado y escribir (por ejemplo, esperando una
+  # aprobación), RungGate vuelve a leer y a decidir antes de escribir. Entre 50 y 2000.
+  max_state_age_ms: 250
+  # Espera máxima de una respuesta del PLC. Sin respuesta, la escritura queda como incierta.
+  timeout_s: 1
 
 tags:
   P1_RUN:     {table: coil, address: 0, writable: true, desc: "Bomba de llenado P1 en marcha"}

@@ -47,6 +47,8 @@ COMMON_KEYS = {"id", "type", "reason"}
 SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
 ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
+PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s"}
+PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10)}
 REG_MAX = 65535
 MAX_GRID = 20000  # estados por pregunta; por encima no se puede demostrar nada y es error
 
@@ -246,6 +248,25 @@ def _check_tags(tags_cfg, rep):
         rep.add(WARNING, "IMPLICIT-WRITABLE", "tags.yaml",
                 f"`writable` no declarado (vale true por defecto) en: {', '.join(sorted(implicit))}")
     return tags
+
+
+def _check_plc(tags_cfg, rep):
+    plc = tags_cfg.get("plc") if isinstance(tags_cfg, dict) else None
+    w = "tags.yaml:plc"
+    if not isinstance(plc, dict):
+        rep.add(ERROR, "PLC-INVALID", w, "falta la sección `plc` (host y port)")
+        return
+    extra = set(plc) - PLC_KEYS
+    if extra:
+        rep.add(ERROR, "PLC-INVALID", w, f"claves desconocidas: {', '.join(sorted(map(str, extra)))}")
+    if not isinstance(plc.get("host"), str) or not plc["host"]:
+        rep.add(ERROR, "PLC-INVALID", w, "`host` tiene que ser un texto")
+    port = plc.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        rep.add(ERROR, "PLC-INVALID", w, "`port` tiene que ser un entero entre 1 y 65535")
+    for key, (lo, hi) in PLC_LIMITS.items():
+        if key in plc and not (_num(plc[key]) and lo <= plc[key] <= hi):
+            rep.add(ERROR, "PLC-INVALID", w, f"`{key}` tiene que ser un número entre {lo} y {hi}")
 
 
 def _check_rules(ctx, rep):
@@ -704,6 +725,7 @@ def _informational(ctx, rep):
 def validate(tags_cfg, policy, model_cfg=None):
     rep = Report()
     tags = _check_tags(tags_cfg, rep)
+    _check_plc(tags_cfg, rep)
     if not isinstance(policy, dict):
         rep.add(ERROR, "POLICY-INVALID", "policy.yaml", "el archivo tiene que ser un mapa")
         return rep
