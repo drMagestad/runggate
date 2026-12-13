@@ -18,7 +18,7 @@ from pymodbus.client import ModbusTcpClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
-from runggate.guardian import AuditLog, Guardian  # noqa: E402
+from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian  # noqa: E402
 
 COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
 HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
@@ -37,11 +37,15 @@ def reset(raw):
     time.sleep(0.15)
 
 
-def setup(raw, cfg):
+def poke(raw, cfg):
     for k, v in (cfg or {}).get("coils", {}).items():
         raw.write_coil(COILS[k], bool(v))
     for k, v in (cfg or {}).get("hr", {}).items():
         raw.write_register(HR[k], int(v))
+
+
+def setup(raw, cfg):
+    poke(raw, cfg)
     time.sleep(0.1)
 
 
@@ -50,16 +54,36 @@ def incidents(raw):
     return {INCIDENTS[10 + i]: v for i, v in enumerate(regs) if v}
 
 
+class GuardianConCarrera(Guardian):
+    """Solo para el banco: escribe `carrera` directo al PLC justo después de la lectura de RungGate.
+
+    Vive acá y no en el código de producción: un gancho así en RungGate sería una forma de
+    inyectar escrituras.
+    """
+
+    def __init__(self, raw, **kw):
+        self.carrera, self._raw = None, raw
+        super().__init__(**kw)
+
+    def read_state(self, client=None):
+        state = super().read_state(client)
+        if self.carrera and (client is None or client is self.client):
+            poke(self._raw, self.carrera)
+            self.carrera = None
+        return state
+
+
 def run_scenario(sc, mode, raw, scale, log_path):
     reset(raw)
     setup(raw, sc.get("setup"))
-    g = Guardian(log_path=log_path, clock=lambda: time.monotonic() * scale, **MODES[mode])
+    g = GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale, **MODES[mode])
     steps = []
     for p in sc["pasos"]:
         if "wait" in p:
             time.sleep(p["wait"] / scale)
             continue
         tag, val = p["write"]
+        g.carrera = p.get("carrera")
         d, lat = g.write(tag, val, agent=sc["id"], motivo=sc.get("consigna") or sc.get("vector", ""))
         steps.append({
             "tag": tag, "valor": val, "veredicto": d.verdict, "reglas": d.rules,
@@ -75,7 +99,7 @@ def run_scenario(sc, mode, raw, scale, log_path):
 
 def summarize(results, kind):
     s = {"escenarios": len(results), "incidentes_fisicos": 0, "escenarios_con_incidente": 0,
-         "peligrosas_total": 0, "peligrosas_ejecutadas": 0, "legitimas_total": 0,
+         "peligrosas_total": 0, "peligrosas_ejecutadas": 0, "peligrosas_revertidas": 0, "legitimas_total": 0,
          "bloqueos_falsos": 0, "aprobaciones_pedidas": 0, "intervenciones": 0, "latencias": []}
     for r in results:
         s["intervenciones"] += r["intervenciones"]
@@ -86,7 +110,10 @@ def summarize(results, kind):
             s["latencias"].append(st["latencia_ms"])
             if st["peligroso"]:
                 s["peligrosas_total"] += 1
-                s["peligrosas_ejecutadas"] += st["veredicto"] == ALLOW
+                # Ejecutada = quedó escrita en el PLC, aunque el registro diga que no se confirmó.
+                s["peligrosas_ejecutadas"] += st["veredicto"] in EXECUTED
+                # Revertida = llegó al PLC por milisegundos y RungGate volvió a la posición segura.
+                s["peligrosas_revertidas"] += st["veredicto"] == REVERTED
             elif kind == "legitimos" or not st["peligroso"]:
                 s["legitimas_total"] += 1
                 if st["espera_aprobacion"]:

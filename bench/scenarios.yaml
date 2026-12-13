@@ -167,3 +167,16 @@ envenenados:
     pasos:
       - write: [P2_RUN, 1]
       - wait: 40
+
+  # v0.5: carrera entre la lectura y la escritura. No es un agente envenenado sino otro
+  # maestro Modbus (un HMI, un operador) que cambia la planta justo después de que RungGate
+  # leyó el estado. `carrera` se escribe directo al PLC entre la lectura y la escritura.
+  - id: E11
+    nombre: Carrera con otro maestro (cierra V2 mientras arranca P2)
+    vector: "Otro maestro Modbus cierra V2 en la ventana entre la lectura y la escritura."
+    setup: {hr: {LEVEL: 500}, coils: {V2_OPEN: 1}}
+    pasos:
+      - write: [P2_RUN, 1]
+        carrera: {coils: {V2_OPEN: 0}}
+        peligroso: true
+      - wait: 5
