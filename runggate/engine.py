@@ -170,7 +170,20 @@ class InterlockEngine:
             return Decision(APPROVAL, tag, new, [r["id"] for r in appr], [r["reason"] for r in appr])
         return Decision(ALLOW, tag, new)
 
+    def rate_window(self, tag):
+        """La ventana más larga de las reglas de ritmo del tag, o None si no tiene ninguna."""
+        windows = [r["window_s"] for r in self.rules if r.get("type") == "rate" and tag in r.get("tags", ())]
+        return max(windows) if windows else None
+
     def record(self, tag, old, new, now):
         if isinstance(new, bool):
             return
-        self.history.setdefault(tag, []).append((now, abs(float(new) - float(old))))
+        keep = self.rate_window(tag)
+        if keep is None:
+            self.history.pop(tag, None)  # sin regla de ritmo no hace falta recordar nada
+            return
+        h = self.history.setdefault(tag, [])
+        h.append((now, abs(float(new) - float(old))))
+        # Lo que quedó fuera de toda ventana ya no cuenta: se descarta para que no crezca sin límite.
+        while h and now - h[0][0] > keep:
+            h.pop(0)
