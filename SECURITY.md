@@ -4,6 +4,16 @@
 
 **Intended use.** Laboratory research prototype. It is not a safety system, it does not replace an SIS, PLC safety logic or hardwired interlocks, and it must not be connected to real equipment.
 
+## Supuestos de despliegue / Deployment assumptions
+
+RungGate solo protege si es el único camino al PLC: Modbus TCP no tiene autenticación. La lista completa de supuestos, y cómo verificar cada uno, está en la sección "Endurecimiento y modelo de amenazas" del [README](README.es.md). Si alguno no se cumple, RungGate no protege. En particular: segmentación de red, lista de permitidos en el PLC, agente sin terminal ni archivos, configuración de solo lectura para el servicio, registro append-only con anclas fuera del equipo, permisivos y latido en la lógica del PLC, y SIS independiente.
+
+RungGate only protects if it is the only path to the PLC: Modbus TCP has no authentication. The full list of assumptions, and how to check each one, is in the "Hardening and threat model" section of the [README](README.md). If any of them does not hold, RungGate does not protect. In particular: network segmentation, an allowlist on the PLC, an agent without shell or file access, read-only configuration for the service, an append-only log with off-host anchors, permissives and a heartbeat in the PLC logic, and an independent SIS.
+
+El simulador (`plant.py`) es solo para laboratorio: no valida todos los pedidos Modbus y cualquiera con acceso a su puerto puede reiniciarlo.
+
+The simulator (`plant.py`) is for the lab only: it does not validate every Modbus request, and anyone with access to its port can reset it.
+
 ## Reportar una vulnerabilidad / Reporting a vulnerability
 
 Si encontrás una forma de que un agente evite RungGate o de alterar el registro de auditoría, reportala en privado usando "Report a vulnerability" en la pestaña Security de este repositorio. No abras un issue público.
