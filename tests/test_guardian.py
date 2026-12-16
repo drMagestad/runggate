@@ -401,3 +401,243 @@ def test_vigilancia_registra_si_la_parada_se_escribio(plc, make):
     rec = next(e for e in map(__import__("json").loads, g.log.path.read_text(encoding="utf-8").splitlines())
                if e["verdict"] == "INTERVENCION")
     assert rec["write_result"] == {"P2_RUN": "ok"}
+
+
+# ---------- v0.6: primero el registro, después el PLC ----------
+def log_entries(g):
+    import json
+    return [json.loads(x) for x in g.log.path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_el_intento_queda_en_disco_antes_de_escribir(plc, make, monkeypatch):
+    g = make()
+    from runggate import audit
+    synced = []
+    real_fsync = audit.os.fsync
+    monkeypatch.setattr(audit.os, "fsync", lambda fd: (synced.append(len(plc.writes)), real_fsync(fd)))
+    d, _ = g.write("P1_SPEED", 60, motivo="subir")
+    assert d.verdict == ALLOW
+    assert synced == [0]  # el fsync del intento pasó antes de la escritura al PLC
+    intento, resultado = log_entries(g)[-2:]
+    assert intento["fase"] == "intento" and intento["value_written"] == 60
+    assert "fase" not in resultado and resultado["verdict"] == ALLOW
+    assert resultado["seq"] == intento["seq"] + 1
+
+
+def test_bloqueos_no_dejan_intento(plc, make):
+    g = make()
+    g.write("HH_BYPASS", 1)
+    assert [e.get("fase") for e in log_entries(g)] == [None, None]  # arranque y bloqueo
+
+
+def test_sin_registro_no_se_escribe(plc, make, monkeypatch):
+    g = make()
+    from runggate import audit
+    monkeypatch.setattr(audit.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    d, _ = g.write("P1_SPEED", 60)
+    assert d.verdict == DENY and d.rules == ["LOG"]
+    assert plc.writes == []
+    assert g.write("P1_SPEED", 55)[0].rules == ["LOG"]  # el registro quedó inutilizable: todo bloqueado
+    assert g.log_failures >= 1
+    monkeypatch.undo()
+
+
+def test_error_del_motor_bloquea_y_se_registra(plc, make, monkeypatch):
+    g = make()
+    monkeypatch.setattr(g.engine, "decide", lambda *a, **k: 1 / 0)
+    d, _ = g.write("P1_SPEED", 60)
+    assert d.verdict == DENY and d.rules == ["INTERNO"]
+    assert "ZeroDivisionError" not in " ".join(d.reasons)  # el detalle no vuelve al agente
+    assert plc.writes == []
+    e = last_log(g)
+    assert e["rules"] == ["INTERNO"] and "ZeroDivisionError" in e["error"]
+
+
+def test_error_despues_de_escribir_es_incierta(plc, make, monkeypatch):
+    g = make()
+    monkeypatch.setattr(g, "_window_check", lambda *a, **k: 1 / 0)
+    d, _ = g.write("P1_SPEED", 60)
+    assert d.verdict == WRITE_UNCERTAIN and d.rules == ["INTERNO"]
+    assert plc.hr[HR["P1_SPEED"]] == 60
+
+
+def test_motivo_y_tag_largos_se_recortan(plc, make):
+    g = make()
+    g.write("X" * 1000, 1, motivo="m" * 10_000)
+    e = last_log(g)
+    assert len(e["tag"]) == 64
+    assert len(e["motivo"]) == 500 + len(" [recortado]")
+
+
+def test_tag_que_no_es_texto(plc, make):
+    g = make()
+    d, _ = g.write(["P1_RUN"], 1)
+    assert d.verdict == DENY and plc.writes == []
+
+
+# ---------- v0.6: vigilancia con latido ----------
+def wait_for(cond, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def verdicts(g):
+    return [e["verdict"] for e in log_entries(g)]
+
+
+def test_plc_caido_al_arrancar_arranca_bloqueado(plc, make):
+    plc.fail_reads_from = 1
+    g = make(supervise=True, supervise_period=0.01)
+    assert g.supervision_status() == "ciega"
+    d, _ = g.write("P1_RUN", 1)
+    assert d.verdict == DENY and d.rules == ["VIGILANCIA"]
+    assert verdicts(g).count("VIGILANCIA_CIEGA") == 1
+
+
+def test_con_la_vigilancia_ciega_solo_se_para(plc, make):
+    plc.set(P1_RUN=1, P2_RUN=1, V2_OPEN=1)
+    g = make(supervise=True, supervise_period=0.01)
+    assert g.supervision_status() == "ok"
+    g._beat -= 5  # latido vencido sin esperar
+    g._stop.set()
+    g._watchdog.join(1)
+    assert g.write("P1_SPEED", 60)[0].rules == ["VIGILANCIA"]
+    assert g.write("V2_OPEN", 0)[0].rules == ["VIGILANCIA"]
+    assert g.write("P2_RUN", "0")[0].rules == ["VIGILANCIA"]  # valor inválido: tampoco
+    assert g.write("P1_RUN", 0)[0].verdict == ALLOW
+    assert g.write("P2_RUN", 0)[0].verdict == ALLOW
+    assert g.write("MAINT_MODE", 1)[0].verdict == ALLOW
+    assert plc.coils[COIL["P1_RUN"]] is False and plc.coils[COIL["MAINT_MODE"]] is True
+
+
+def test_error_del_modelo_no_mata_el_hilo_y_se_registra_una_vez(plc, make, monkeypatch):
+    g = make(supervise=True, supervise_period=0.01)
+    monkeypatch.setattr(g.model, "time_to_hazard", lambda *a, **k: 1 / 0)
+    assert wait_for(lambda: g.supervision_status() == "ciega")
+    time.sleep(0.1)
+    assert g._watchdog.is_alive()
+    assert verdicts(g).count("VIGILANCIA_CIEGA") == 1
+    assert g.write("P1_RUN", 1)[0].rules == ["VIGILANCIA"]
+    monkeypatch.undo()
+    assert wait_for(lambda: g.supervision_status() == "ok")
+    assert "VIGILANCIA_RECUPERADA" in verdicts(g)
+    assert g.write("P1_SPEED", 60)[0].verdict == ALLOW
+
+
+def test_plc_que_se_cae_y_vuelve(plc, make):
+    g = make(supervise=True, supervise_period=0.01)
+    plc.fail_reads_from = plc.state_reads + 1
+    assert wait_for(lambda: g.supervision_status() == "ciega")
+    plc.fail_reads_from = None
+    assert wait_for(lambda: g.supervision_status() == "ok")
+    v = verdicts(g)
+    assert v.index("VIGILANCIA_CIEGA") < v.index("VIGILANCIA_RECUPERADA")
+
+
+def test_vigilancia_que_queda_ciega_durante_la_aprobacion(plc, make):
+    plc.set(LEVEL_SP=60)
+
+    def approver(d, motivo):
+        g._beat -= 5
+        g._stop.set()
+        g._watchdog.join(1)
+        return True
+
+    g = make(supervise=True, supervise_period=0.01, approver=approver)
+    d, _ = g.write("LEVEL_SP", 72)
+    assert d.rules == ["VIGILANCIA"] and plc.hr[HR["LEVEL_SP"]] == 60
+
+
+def test_sin_vigilancia_configurada_no_hay_latido(plc, make):
+    g = make(supervise=False)
+    assert g.supervision_status() == "apagada"
+    assert g.write("P1_SPEED", 60)[0].verdict == ALLOW
+
+
+def test_plc_que_no_conecta_al_arrancar_queda_registrado(plc, make, monkeypatch):
+    monkeypatch.setattr(plc, "connect", lambda: False)
+    g = make()
+    assert "PLC_SIN_CONEXION" in verdicts(g)
+
+
+# ---------- v0.6: el ritmo sobrevive a un reinicio ----------
+def restart(g, make):
+    g.close()
+    return make()
+
+
+def test_reiniciar_no_borra_el_ritmo(plc, make):
+    plc.set(P1_SPEED=60)
+    g = make()
+    assert g.write("P1_SPEED", 80)[0].verdict == ALLOW  # +20: llena RATE-01
+    g = restart(g, make)
+    d, _ = g.write("P1_SPEED", 70)
+    assert d.verdict == DENY and "RATE-01" in d.rules
+    assert "RITMO_RESTAURADO" in verdicts(g)
+
+
+def edit_log(g, make, fn):
+    import hashlib
+    import json
+    path = g.log.path
+    g.close()
+    out, prev = [], "0" * 64
+    for line in path.read_text(encoding="utf-8").splitlines():
+        e = json.loads(line)
+        e.pop("hash")
+        fn(e)
+        e["prev"] = prev
+        e["hash"] = hashlib.sha256(json.dumps(e, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        prev = e["hash"]
+        out.append(json.dumps(e, ensure_ascii=False))
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return make()
+
+
+def test_escritura_vieja_no_cuenta(plc, make):
+    plc.set(P1_SPEED=60)
+    g = make()
+    g.write("P1_SPEED", 80)
+    g = edit_log(g, make, lambda e: e.update(ts=e["ts"] - 61) if "ts" in e else None)
+    assert g.write("P1_SPEED", 70)[0].verdict == ALLOW
+
+
+def test_hora_futura_cuenta_como_reciente(plc, make):
+    plc.set(P1_SPEED=60)
+    g = make()
+    g.write("P1_SPEED", 80)
+    g = edit_log(g, make, lambda e: e.update(ts=e["ts"] + 3600) if "ts" in e else None)
+    assert g.write("P1_SPEED", 70)[0].rules == ["RATE-01"]
+
+
+def test_no_se_restauran_bloqueos_intentos_ni_modo_sin_runggate(plc, make):
+    plc.set(P1_SPEED=60)
+    g = make(enabled=False)
+    g.write("P1_SPEED", 80)  # sin RungGate: no cuenta (no pasó por las reglas)
+    g = restart(g, make)
+    assert g.write("P1_SPEED", 70)[0].verdict == ALLOW  # +10 desde 80
+    plc.write_mode = "exception"
+    assert g.write("P1_SPEED", 75)[0].verdict == WRITE_FAILED  # no llegó al PLC: no cuenta
+    plc.write_mode = "ok"
+    g = restart(g, make)
+    assert sum(c for _, c in g.engine.history["P1_SPEED"]) == 10  # solo el intento real, una vez
+
+
+def test_el_historial_se_poda(plc, make):
+    clock = Clock()
+    g = make(clock=clock)
+    for i in range(300):
+        clock.t += 10
+        g.write("P1_SPEED", 50 + (i % 2))
+    assert len(g.engine.history["P1_SPEED"]) <= 7  # 60 s de ventana / 10 s entre escrituras
+
+
+def test_sin_regla_de_ritmo_no_hay_historial():
+    from runggate.engine import InterlockEngine
+    eng = InterlockEngine({"X": {"table": "hr", "address": 0}}, [])
+    eng.record("X", 0, 5, 0.0)
+    assert eng.history == {}
