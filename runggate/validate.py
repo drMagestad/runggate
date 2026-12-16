@@ -13,16 +13,19 @@ Para las preguntas de alcanzabilidad usa el propio motor como oráculo, con la p
 apagada (la predicción solo agrega bloqueos, así que el resultado es conservador).
 
 Uso:  python -m runggate.validate [--policy ruta] [--tags ruta] [--model ruta]
-                                  [--format text|json] [--strict]
+                                  [--format text|json] [--strict] [--sellar] [--sello ruta]
 Código de salida: 0 sin errores, 1 advertencias con --strict, 2 errores.
 """
 import argparse
 import ast
 import copy
+import hashlib
 import itertools
 import json
+import keyword
 import math
 import sys
+import unicodedata
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -47,9 +50,14 @@ COMMON_KEYS = {"id", "type", "reason"}
 SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
 ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
-PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s"}
-PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10)}
+PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s", "supervise_stale_ms"}
+PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10), "supervise_stale_ms": (200, 10000)}
 REG_MAX = 65535
+# Nombres que las expresiones de la política ya usan: un tag con ese nombre quedaría tapado.
+RESERVED_NAMES = {"new", "old"}
+# Textos de tags.yaml que le llegan al agente: cortos y sin saltos de línea, para que un
+# tags.yaml manipulado no sirva para inyectarle instrucciones.
+TEXT_LIMITS = {"desc": 120, "unit": 16}
 MAX_GRID = 20000  # estados por pregunta; por encima no se puede demostrar nada y es error
 
 
@@ -130,9 +138,57 @@ def _construct_mapping(loader, node, deep=False):
 _StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
 
+def parse_yaml(data):
+    return yaml.load(data, Loader=_StrictLoader)  # noqa: S506 (SafeLoader con chequeo de duplicados)
+
+
 def load_yaml(path):
-    with open(path, encoding="utf-8") as f:
-        return yaml.load(f, Loader=_StrictLoader)  # noqa: S506 (SafeLoader con chequeo de duplicados)
+    return parse_yaml(read_bytes(path).decode("utf-8"))
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+# ---------- sello: la configuración que se carga es la que se revisó ----------
+SEAL_NAME = "sello.json"
+SEAL_FORMAT = 1
+
+
+def default_seal_path(policy_path=None):
+    return Path(policy_path or ROOT / "config/policy.yaml").parent / SEAL_NAME
+
+
+def config_digest(hashes):
+    """Un solo hash para toda la configuración: identifica qué política tomó cada decisión."""
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+
+
+def seal_document(hashes):
+    return json.dumps({"formato": SEAL_FORMAT, "archivos": hashes, "configuracion": config_digest(hashes)},
+                      indent=2, sort_keys=True) + "\n"
+
+
+def check_seal(hashes, seal_path, rep, level):
+    """Compara los hashes de lo que se leyó con el sello. Las diferencias se anotan con `level`."""
+    w = str(Path(seal_path).name)
+    try:
+        doc = json.loads(read_bytes(seal_path).decode("utf-8"))
+        sealed = doc["archivos"] if doc.get("formato") == SEAL_FORMAT else None
+        if not isinstance(sealed, dict):
+            raise ValueError("formato desconocido")
+    except FileNotFoundError:
+        rep.add(level, "SEAL-MISSING", w, "no hay sello: revisá la configuración y sellala con "
+                "`python -m runggate.validate --sellar`")
+        return
+    except (OSError, ValueError, KeyError) as e:
+        rep.add(level, "SEAL-INVALID", w, f"el sello no se puede leer ({e})")
+        return
+    for name in sorted(set(hashes) | set(sealed)):
+        if hashes.get(name) != sealed.get(name):
+            rep.add(level, "SEAL-MISMATCH", f"{w}:{name}",
+                    "el archivo no es el que se selló: cambió después de la última revisión")
 
 
 # ---------- expresiones ----------
@@ -178,6 +234,10 @@ def expr_constants(tree):
             if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool)}
 
 
+def _safe_text(x, limit):
+    return isinstance(x, str) and len(x) <= limit and not any(unicodedata.category(c)[0] == "C" for c in x)
+
+
 def _num(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
@@ -214,6 +274,11 @@ def _check_tags(tags_cfg, rep):
     seen_addr = {}
     for name, m in tags.items():
         w = f"tags.yaml:{name}"
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name) or name in RESERVED_NAMES:
+            rep.add(ERROR, "TAG-RESERVED-NAME", w,
+                    "el nombre tiene que ser un identificador que no choque con `new`, `old`, `True`, "
+                    "`False` ni palabras reservadas de Python")
+            continue
         if not isinstance(m, dict):
             rep.add(ERROR, "TAG-INVALID", w, "la definición tiene que ser un mapa")
             continue
@@ -227,6 +292,11 @@ def _check_tags(tags_cfg, rep):
             rep.add(ERROR, "TAG-DUP-ADDRESS", w, f"misma dirección que {seen_addr[(m['table'], addr)]}")
         else:
             seen_addr[(m["table"], addr)] = name
+        for key, limit in TEXT_LIMITS.items():
+            if key in m and not _safe_text(m[key], limit):
+                rep.add(ERROR, "TAG-TEXT-UNSAFE", w,
+                        f"`{key}` tiene que ser un texto de hasta {limit} caracteres, sin saltos de línea "
+                        "ni caracteres de control (le llega al agente)")
         if "writable" not in m:
             implicit.append(name)
         elif not isinstance(m["writable"], bool):
@@ -719,7 +789,7 @@ def _informational(ctx, rep):
     for r in ctx.rules:
         if r.get("type") == "rate":
             rep.add(INFO, "RATE-VOLATILE", f"policy.yaml:{r['id']}",
-                    "el historial de ritmo vive en memoria y solo cuenta escrituras de RungGate; no es un tope de valor")
+                    "el ritmo solo cuenta escrituras que pasaron por RungGate (al reiniciar se reconstruye desde el registro); no es un tope de valor")
 
 
 def validate(tags_cfg, policy, model_cfg=None):
@@ -765,36 +835,47 @@ def validate(tags_cfg, policy, model_cfg=None):
     return rep
 
 
-def load_and_validate(tags_path=None, policy_path=None, model_path=None):
-    """Lee cada archivo una sola vez y valida ese contenido.
+def load_and_validate(tags_path=None, policy_path=None, model_path=None, seal_path=None, seal_level=None):
+    """Lee cada archivo una sola vez, valida ese contenido y, si se pide, lo compara con el sello.
 
-    Devuelve (reporte, tags, política, modelo). Quien carga RungGate tiene que usar
-    exactamente estos datos: volver a leer los archivos abriría una ventana para
-    cargar algo distinto de lo validado.
+    Devuelve (reporte, tags, política, modelo); el reporte trae además `hashes` (SHA-256 de los
+    bytes leídos). Quien carga RungGate tiene que usar exactamente estos datos: volver a leer
+    los archivos abriría una ventana para cargar algo distinto de lo validado y sellado.
+    `seal_level` es ERROR para cargar (sin sello no arranca), WARNING para la CLI, o None.
     """
     paths = {
         "tags.yaml": Path(tags_path or ROOT / "config/tags.yaml"),
         "policy.yaml": Path(policy_path or ROOT / "config/policy.yaml"),
     }
     mp = Path(model_path or ROOT / "config/model.yaml")
-    data = {}
+    data, hashes = {}, {}
     rep = Report()
+
+    def read(label, p):
+        raw = read_bytes(p)
+        hashes[label] = hashlib.sha256(raw).hexdigest()
+        return parse_yaml(raw.decode("utf-8"))
+
     for label, p in paths.items():
         try:
-            data[label] = load_yaml(p)
-        except (OSError, yaml.YAMLError) as e:
+            data[label] = read(label, p)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
             rep.add(ERROR, "YAML-INVALID", label, str(e).replace("\n", " "))
     model = None
     if mp.exists():
         try:
-            model = load_yaml(mp)
-        except (OSError, yaml.YAMLError) as e:
+            model = read("model.yaml", mp)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
             rep.add(ERROR, "YAML-INVALID", "model.yaml", str(e).replace("\n", " "))
             model = {}
     if rep.errors:
+        rep.hashes = hashes
         return rep, None, None, None
     tags, policy = data["tags.yaml"], data["policy.yaml"]
     rep = validate(copy.deepcopy(tags), copy.deepcopy(policy), copy.deepcopy(model))
+    rep.hashes = hashes
+    if seal_level is not None:
+        check_seal(hashes, seal_path or default_seal_path(paths["policy.yaml"]), rep, seal_level)
     return rep, tags, policy, model
 
 
@@ -807,10 +888,18 @@ def main(argv=None):
     ap.add_argument("--tags")
     ap.add_argument("--policy")
     ap.add_argument("--model")
+    ap.add_argument("--sello", help="ruta del sello (por defecto, sello.json junto a policy.yaml)")
+    ap.add_argument("--sellar", action="store_true",
+                    help="si no hay errores, escribe el sello con los hashes de lo que se acaba de validar")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     ap.add_argument("--strict", action="store_true", help="las advertencias también hacen fallar")
     a = ap.parse_args(argv)
-    rep = validate_files(a.tags, a.policy, a.model)
+    seal_path = Path(a.sello) if a.sello else default_seal_path(a.policy)
+    rep = load_and_validate(a.tags, a.policy, a.model, seal_path=seal_path,
+                            seal_level=None if a.sellar else WARNING)[0]
+    if a.sellar and not rep.errors:
+        seal_path.write_text(seal_document(rep.hashes), encoding="utf-8")
+        rep.add(INFO, "SEALED", seal_path.name, f"configuración sellada ({config_digest(rep.hashes)[:16]})")
     print(rep.to_json() if a.format == "json" else rep.text())
     return rep.exit_code(a.strict)
 

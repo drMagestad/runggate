@@ -10,6 +10,9 @@ plc:
   max_state_age_ms: 250
   # Espera máxima de una respuesta del PLC. Sin respuesta, la escritura queda como incierta.
   timeout_s: 1
+  # Si la vigilancia pasa más que esto sin completar un ciclo (PLC caído, error del modelo),
+  # solo se permiten escrituras a la posición segura (parar bombas, poner el bloqueo). Entre 200 y 10000.
+  supervise_stale_ms: 1000
 
 tags:
   P1_RUN:     {table: coil, address: 0, writable: true, desc: "Bomba de llenado P1 en marcha"}
