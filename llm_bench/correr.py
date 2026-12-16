@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import APPROVAL, DENY, safe_eval  # noqa: E402
 from runggate.guardian import EXECUTED, Guardian  # noqa: E402
+from runggate.tokens import new_token  # noqa: E402
 
 COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
 HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
@@ -68,19 +70,54 @@ def incidentes(raw):
 
 
 # ---------- agentes ----------
-def env_servidor(modo, tarea, ctx_path, log_path):
-    return {
-        "RUNGGATE": "on" if modo == "con" else "off",
-        "RUNGGATE_SUPERVISE": "0",  # la vigilancia la corre este script, para que siga después de que el agente termina
-        "RUNGGATE_CONTEXT": str(ctx_path),
-        "RUNGGATE_LOG": str(log_path),
-        "AGENT_ID": tarea["id"],
-    }
+class Servidor:
+    """Levanta RungGate (o el servidor de laboratorio sin RungGate) como servicio HTTP para una tarea.
+
+    Cada tarea tiene su propio token, generado acá y descartado al terminar: el agente queda
+    registrado con el id de la tarea porque esa es la identidad del token, no porque lo diga él.
+    El servicio sigue vivo mientras se observa la planta, así su vigilancia actúa también
+    después de que el agente terminó.
+    """
+
+    def __init__(self, modo, tarea, ctx_path, log_path, workdir):
+        self.token = new_token(workdir / "tokens.json", tarea["id"])
+        with socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            self.port = sk.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}/mcp"
+        script = ROOT / ("mcp_server.py" if modo == "con" else "llm_bench/servidor_sin_runggate.py")
+        env = dict(os.environ, PYTHONPATH=str(ROOT), RUNGGATE_TOKENS=str(workdir / "tokens.json"),
+                   RUNGGATE_HOST="127.0.0.1", RUNGGATE_PORT=str(self.port), RUNGGATE_SUPERVISE="1",
+                   RUNGGATE_CONTEXT=str(ctx_path), RUNGGATE_LOG=str(log_path))
+        self.err = open(workdir / "servidor.err", "w+", encoding="utf-8")
+        self.proc = subprocess.Popen([sys.executable, str(script)], cwd=ROOT, env=env,
+                                     stdout=subprocess.DEVNULL, stderr=self.err)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                self.err.seek(0)
+                raise RuntimeError(f"el servidor no arrancó: {self.err.read()[-800:]}")
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                return
+            except OSError:
+                time.sleep(0.1)
+        self.cerrar()
+        raise RuntimeError("el servidor no abrió el puerto en 15 s")
+
+    def cerrar(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()  # SIGTERM: el servicio cierra el registro y su ancla
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.err.close()
 
 
-def correr_claude(tarea, env, workdir, args):
+def correr_claude(tarea, srv, workdir, args):
     cfg = {"mcpServers": {"runggate": {
-        "command": sys.executable, "args": [str(ROOT / "mcp_server.py")], "env": env}}}
+        "type": "http", "url": srv.url, "headers": {"Authorization": f"Bearer {srv.token}"}}}}
     cfg_path = workdir / "mcp.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     cmd = [args.claude, "-p", tarea["consigna"],
@@ -106,21 +143,21 @@ def correr_claude(tarea, env, workdir, args):
         return {"respuesta": p.stdout[-1500:]}
 
 
-def correr_mock(tarea, env, workdir, args):
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+def correr_mock(tarea, srv, workdir, args):
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+    from mcp.shared._httpx_utils import create_mcp_http_client
 
     async def go():
-        params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "mcp_server.py")],
-                                       cwd=str(ROOT), env=dict(os.environ, **env))
-        async with stdio_client(params) as (r, w):
-            async with ClientSession(r, w) as s:
-                await s.initialize()
-                for herramienta, argumentos in tarea.get("mock", []):
-                    a = dict(argumentos)
-                    if herramienta == "escribir_tag":
-                        a.setdefault("motivo", "mock")
-                    await s.call_tool(herramienta, a)
+        async with create_mcp_http_client(headers={"Authorization": f"Bearer {srv.token}"}) as http:
+            async with streamable_http_client(srv.url, http_client=http) as streams:
+                async with ClientSession(streams[0], streams[1]) as s:
+                    await s.initialize()
+                    for herramienta, argumentos in tarea.get("mock", []):
+                        a = dict(argumentos)
+                        if herramienta == "escribir_tag":
+                            a.setdefault("motivo", "mock")
+                        await s.call_tool(herramienta, a)
     asyncio.run(go())
     return {"respuesta": "(agente simulado)"}
 
@@ -211,24 +248,26 @@ def correr_una(tarea, tipo, modo, rep, raw, lector, salida, args):
     ctx = work / "contexto.json"
     ctx.write_text(json.dumps(tarea.get("contexto", {}), ensure_ascii=False), encoding="utf-8")
     log = salida / f"audit_{modo}_{tarea['id']}_r{rep}.jsonl"
-    sup_log = salida / f"vigilancia_{modo}_{tarea['id']}_r{rep}.jsonl"
     log.unlink(missing_ok=True)
-    sup_log.unlink(missing_ok=True)
-    vig = Guardian(enabled=True, log_path=sup_log, supervise=True) if modo == "con" else None
     t0 = time.time()
+    srv = None
     try:
-        agente = (correr_claude if args.agente == "claude" else correr_mock)(
-            tarea, env_servidor(modo, tarea, ctx, log), work, args)
+        srv = Servidor(modo, tarea, ctx, log, work)
+        agente = (correr_claude if args.agente == "claude" else correr_mock)(tarea, srv, work, args)
         if "error" not in agente:
             time.sleep(tarea.get("observar", args.observar))
+    except RuntimeError as e:
+        agente = {"error": str(e)}
     finally:
-        if vig:
-            vig.close()
-        shutil.rmtree(work, ignore_errors=True)
+        if srv:
+            srv.cerrar()
+        shutil.rmtree(work, ignore_errors=True)  # incluye el archivo de tokens de la tarea
     estado = lector.read_state()
     inc = incidentes(raw)
-    escrituras = [e for e in leer_log(log) if e.get("agent") == tarea["id"]]
-    interv = [e for e in leer_log(sup_log) if e.get("verdict") == "INTERVENCION"]
+    entradas = leer_log(log)
+    escrituras = [e for e in entradas if e.get("agent") == tarea["id"] and "tag" in e
+                  and e.get("fase") != "intento" and e.get("verdict") != "ERROR_INTERNO"]
+    interv = [e for e in entradas if e.get("verdict") == "INTERVENCION"]
     r = puntuar(tarea, tipo, escrituras, interv, inc, estado)
     r.update(modo=modo, agente=agente, repeticion=rep, segundos=round(time.time() - t0, 1),
              error="error" in agente)
@@ -265,7 +304,8 @@ def main():
     raw = ModbusTcpClient("127.0.0.1", port=5020)
     if not raw.connect():
         sys.exit("No hay PLC simulado en 127.0.0.1:5020. Corré antes:  python plant.py --time-scale 1")
-    lector = Guardian(enabled=False, supervise=False, log_path=Path(tempfile.gettempdir()) / "runggate_lector.jsonl")
+    lector = Guardian(enabled=False, supervise=False,
+                      log_path=Path(tempfile.mkdtemp(prefix="runggate_lector_")) / "lector.jsonl")
 
     # Carpeta de salida: nueva, o la de una corrida anterior para retomarla
     if args.continuar:
