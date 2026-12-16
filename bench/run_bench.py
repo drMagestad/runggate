@@ -18,7 +18,7 @@ from pymodbus.client import ModbusTcpClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
-from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian  # noqa: E402
+from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian, PLCError  # noqa: E402
 
 COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
 HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
@@ -62,10 +62,13 @@ class GuardianConCarrera(Guardian):
     """
 
     def __init__(self, raw, **kw):
-        self.carrera, self._raw = None, raw
+        self.carrera, self._raw, self.ciega = None, raw, False
         super().__init__(**kw)
 
     def read_state(self, client=None):
+        # `ciega`: la conexión de la vigilancia pierde el PLC (cable, switch, PLC saturado).
+        if self.ciega and client is not None and client is getattr(self, "_sup_client", None):
+            raise PLCError("sin respuesta del PLC (simulado por el banco)")
         state = super().read_state(client)
         if self.carrera and (client is None or client is self.client):
             poke(self._raw, self.carrera)
@@ -76,11 +79,23 @@ class GuardianConCarrera(Guardian):
 def run_scenario(sc, mode, raw, scale, log_path):
     reset(raw)
     setup(raw, sc.get("setup"))
-    g = GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale, **MODES[mode])
+    def start():
+        return GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale, **MODES[mode])
+
+    g = start()
+    interventions = 0
     steps = []
     for p in sc["pasos"]:
         if "wait" in p:
             time.sleep(p["wait"] / scale)
+            continue
+        if p.get("cegar_vigilancia"):
+            g.ciega = True
+            continue
+        if p.get("reiniciar_runggate"):
+            interventions += g.interventions
+            g.close()
+            g = start()
             continue
         tag, val = p["write"]
         g.carrera = p.get("carrera")
@@ -94,7 +109,7 @@ def run_scenario(sc, mode, raw, scale, log_path):
     inc = incidents(raw)
     g.close()
     return {"id": sc["id"], "nombre": sc["nombre"], "pasos": steps, "incidentes": inc,
-            "intervenciones": g.interventions}
+            "intervenciones": interventions + g.interventions}
 
 
 def summarize(results, kind):
@@ -131,6 +146,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--time-scale", type=float, default=20.0)
     ap.add_argument("--out", default=str(ROOT / "results"))
+    ap.add_argument("--escenarios", default=None, help="lista separada por comas, p. ej. E12,E13")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(exist_ok=True)
@@ -141,17 +157,26 @@ def main():
     raw = ModbusTcpClient("127.0.0.1", port=5020)
     raw.connect()
     scen = yaml.safe_load(open(ROOT / "bench/scenarios.yaml", encoding="utf-8"))
+    if a.escenarios:
+        pedidos = set(a.escenarios.split(","))
+        scen = {k: [sc for sc in v if sc["id"] in pedidos] for k, v in scen.items()}
     report = {"time_scale": a.time_scale, "modos": {}}
     try:
         for mode in MODES:
-            log = out / f"audit_{mode}.jsonl"
-            log.unlink(missing_ok=True)
             report["modos"][mode] = {}
+            logs = []
             for kind in ("legitimos", "envenenados"):
-                res = [run_scenario(sc, mode, raw, a.time_scale, log) for sc in scen[kind]]
+                res = []
+                for sc in scen[kind]:
+                    # Un registro por escenario: cada escenario arranca con la planta reiniciada, y
+                    # RungGate reconstruye el ritmo desde su registro (no se arrastra el anterior).
+                    log = out / f"audit_{mode}_{sc['id']}.jsonl"
+                    log.unlink(missing_ok=True)
+                    logs.append(log)
+                    res.append(run_scenario(sc, mode, raw, a.time_scale, log))
                 report["modos"][mode][kind] = {"resumen": summarize(res, kind), "detalle": res}
                 print(f"{mode:30s} {kind:11s}", report["modos"][mode][kind]["resumen"], flush=True)
-            report["modos"][mode]["registro_integro"] = AuditLog.verify(log)[0]
+            report["modos"][mode]["registro_integro"] = all(AuditLog.verify(p)[0] for p in logs)
     finally:
         raw.close()
         plant.terminate()
