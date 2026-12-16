@@ -1,0 +1,7 @@
+# Dependencias directas de RungGate, con los rangos aceptados.
+# requirements.txt se genera desde acá con versiones fijas y hashes:
+#   pip-compile --generate-hashes --strip-extras --allow-unsafe -o requirements.txt requirements.in
+pymodbus>=3.16,<4
+mcp>=2.3,<3
+pyyaml>=6
+uvicorn>=0.30

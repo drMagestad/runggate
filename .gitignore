@@ -13,3 +13,7 @@ capturas/
 screenshots/
 *.local.yaml
 llm_bench/tareas.privado.yaml
+
+# v0.6: tokens de agentes (solo hashes, pero no van al repo) y registros archivados
+tokens*.json
+audit*.jsonl.*
