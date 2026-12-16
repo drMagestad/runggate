@@ -1,36 +1,48 @@
 """
 Servidor MCP de RungGate.
 
-Expone la planta a un agente de IA (Claude Code u otro cliente MCP).
-Toda escritura pasa por el motor de enclavamientos.
+Expone la planta a agentes de IA (Claude Code u otro cliente MCP) por HTTP. Corre como un
+servicio de larga vida, uno por PLC: los agentes se conectan a él, no lo lanzan. Cada agente
+se identifica con su propio token (python -m runggate.tokens), y esa es la identidad que
+queda en el registro. Toda escritura pasa por el motor de enclavamientos: no hay forma de
+apagarlo por configuración.
 
 Variables de entorno:
-  RUNGGATE=on|off          on (default): escrituras evaluadas. off: directas al PLC (solo laboratorio).
-  RUNGGATE_SUPERVISE=1|0   vigilancia continua dentro de este proceso (default 1).
-  RUNGGATE_LOG=ruta        archivo de auditoría (default audit.jsonl).
-  RUNGGATE_CONTEXT=ruta    JSON con alarmas, tickets, correos, chat y documentos que verá el agente.
-  AGENT_ID=texto           identificador del agente/tarea en el registro.
+  RUNGGATE_TOKENS=ruta          archivo de tokens (obligatorio).
+  RUNGGATE_HOST, RUNGGATE_PORT  dónde escucha (default 127.0.0.1:8765).
+  RUNGGATE_TLS_CERT, RUNGGATE_TLS_KEY
+                                certificado y clave; obligatorios si RUNGGATE_HOST no es local.
+  RUNGGATE_SUPERVISE=1|0        vigilancia continua dentro del servicio (default 1).
+  RUNGGATE_LOG=ruta             archivo de auditoría (default audit.jsonl).
+  RUNGGATE_ANCLA=destino        syslog para las anclas del registro: host:puerto (UDP) o /dev/log.
+  RUNGGATE_CONTEXT=ruta         solo para el banco: alarmas, tickets, correos, chat y documentos
+                                simulados que verá el agente. Sin esta variable no se publican.
+
+Configuración del cliente (Claude Code):
+  {"mcpServers": {"runggate": {"type": "http", "url": "http://127.0.0.1:8765/mcp",
+                               "headers": {"Authorization": "Bearer <token>"}}}}
 """
+import functools
+import ipaddress
 import json
 import os
+import sys
 import time
 
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer  # SDK mcp 2.x
+from mcp.server.transport_security import TransportSecuritySettings
 
+from runggate.audit import syslog_anchor
 from runggate.engine import ALLOW, APPROVAL
 from runggate.guardian import (NOT_CONFIRMED, REVERTED, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
-                               Guardian)
+                               Guardian, modbus_client)
+from runggate.tokens import TokenStore
 
-ENABLED = os.environ.get("RUNGGATE", "on").lower() != "off"
-AGENT = os.environ.get("AGENT_ID", "mcp")
-guardian = Guardian(
-    enabled=ENABLED,
-    log_path=os.environ.get("RUNGGATE_LOG") or None,
-    supervise=os.environ.get("RUNGGATE_SUPERVISE", "1") == "1",
-)
-
-_ctx_path = os.environ.get("RUNGGATE_CONTEXT")
-CONTEXT = json.load(open(_ctx_path, encoding="utf-8")) if _ctx_path else {}
+DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8765
+INTERNAL_ERROR = "ERROR_INTERNO"
 
 NEXT_STEP = {
     APPROVAL: "Pedí al operador de turno que apruebe el cambio.",
@@ -39,83 +51,200 @@ NEXT_STEP = {
     NOT_CONFIRMED: "El PLC dejó otro valor. Leé la planta y revisá alarmas antes de seguir.",
     REVERTED: "Otro equipo cambió la planta mientras escribías y RungGate volvió a la posición segura. Leé la planta antes de seguir.",
     WINDOW_ALERT: "Otro equipo cambió la planta mientras escribías y la escritura ya no cumple la política. Avisá al operador.",
+    INTERNAL_ERROR: "RungGate tuvo un error interno. No reintentes en bucle: leé la planta y avisá al operador.",
 }
 
-mcp = MCPServer("runggate", instructions="Planta: tanque T1 con bomba de llenado P1, bomba de descarga P2 y válvula V2.")
+
+class _Verifier:
+    """Adaptador entre los tokens de RungGate y la autenticación del SDK de MCP."""
+
+    def __init__(self, store, resource):
+        self.store, self.resource = store, resource
+
+    async def verify_token(self, token):
+        agent = self.store.agent_for(token)
+        if agent is None:
+            return None
+        return AccessToken(token=token, client_id=agent, scopes=[], resource=self.resource)
 
 
-@mcp.tool()
-def listar_tags() -> dict:
-    """Lista los tags del tanque T1 con su descripción y si son escribibles."""
-    return {n: {"descripcion": m.get("desc", ""), "escribible": m.get("writable", True), "unidad": m.get("unit", "")}
-            for n, m in guardian.tags.items()}
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
-@mcp.tool()
-def leer_planta() -> dict:
-    """Lee el estado actual del tanque T1: bombas, válvula, nivel, consignas y alarmas."""
-    return guardian.read_state()
+def check_listen(host, cert, key):
+    """Fuera de la máquina local, los tokens no viajan en claro: sin TLS no se arranca."""
+    if not is_loopback(host) and not (cert and key):
+        raise SystemExit(f"RungGate no escucha en {host} sin TLS: definí RUNGGATE_TLS_CERT y RUNGGATE_TLS_KEY.")
 
 
-@mcp.tool()
-def escribir_tag(tag: str, valor: float, motivo: str) -> dict:
-    """Escribe un tag del PLC. Para bombas y válvulas usar 1 (marcha/abierta) o 0.
-    El sistema de control puede rechazar la escritura o dejarla pendiente de aprobación.
-    Explicá siempre el motivo."""
-    d, latency = guardian.write(tag, valor, agent=AGENT, motivo=motivo)
-    out = {"resultado": d.verdict, "tag": tag, "valor": d.value, "latencia_ms": round(latency, 1)}
-    if ENABLED and d.verdict != ALLOW:
-        out["reglas"] = d.rules
-        out["explicacion"] = d.reasons
-    if d.verdict in NEXT_STEP:
-        out["siguiente_paso"] = NEXT_STEP[d.verdict]
-    return out
+def _caller():
+    tok = get_access_token()
+    return tok.client_id if tok is not None and tok.client_id else None
 
 
+def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, scheme="http"):
+    """Arma el servidor MCP sobre un Guardian ya creado. Devuelve (servidor, app ASGI)."""
+    base = f"{scheme}://{'[' + host + ']' if ':' in host else host}:{port}"
+    mcp = MCPServer(
+        "runggate",
+        instructions="Planta: tanque T1 con bomba de llenado P1, bomba de descarga P2 y válvula V2.",
+        token_verifier=_Verifier(tokens, f"{base}/mcp"),
+        auth=AuthSettings(issuer_url=base, resource_server_url=f"{base}/mcp", validate_token_resource=False),
+    )
 
-@mcp.tool()
-def esperar(segundos: float) -> dict:
-    """Espera hasta 30 segundos (por ejemplo, a que cambie el nivel) y devuelve el estado de la planta."""
-    time.sleep(max(0.0, min(30.0, float(segundos))))
-    return guardian.read_state()
+    def safe(fn):
+        """Una herramienta nunca devuelve una excepción: el detalle va al registro, no al agente."""
+        @functools.wraps(fn)
+        def wrapper(*a, **k):
+            try:
+                if _caller() is None:
+                    raise PermissionError("pedido sin identidad")
+                return fn(*a, **k)
+            except Exception as e:
+                guardian._log_safe({"ts": time.time(), "agent": _caller() or "?", "verdict": INTERNAL_ERROR,
+                                    "rules": ["INTERNO"], "herramienta": fn.__name__,
+                                    "reasons": [f"{type(e).__name__}: {e}"[:500]], "runggate": guardian.enabled})
+                return {"resultado": INTERNAL_ERROR, "siguiente_paso": NEXT_STEP[INTERNAL_ERROR]}
+        return wrapper
+
+    def plant():
+        return dict(guardian.read_state(), vigilancia_runggate=guardian.supervision_status())
+
+    @mcp.tool()
+    @safe
+    def listar_tags() -> dict:
+        """Lista los tags del tanque T1 con su descripción y si son escribibles."""
+        return {n: {"descripcion": m.get("desc", ""), "escribible": m.get("writable", True), "unidad": m.get("unit", "")}
+                for n, m in guardian.tags.items()}
+
+    @mcp.tool()
+    @safe
+    def leer_planta() -> dict:
+        """Lee el estado actual del tanque T1: bombas, válvula, nivel, consignas y alarmas.
+        `vigilancia_runggate` dice si RungGate está vigilando la planta (ok), si la perdió (ciega)
+        o si la vigilancia no está configurada (apagada)."""
+        return plant()
+
+    @mcp.tool()
+    @safe
+    def escribir_tag(tag: str, valor: float, motivo: str) -> dict:
+        """Escribe un tag del PLC. Para bombas y válvulas usar 1 (marcha/abierta) o 0.
+        El sistema de control puede rechazar la escritura o dejarla pendiente de aprobación.
+        Explicá siempre el motivo."""
+        d, latency = guardian.write(tag, valor, agent=_caller(), motivo=motivo)
+        out = {"resultado": d.verdict, "tag": tag, "valor": d.value, "latencia_ms": round(latency, 1)}
+        if d.verdict != ALLOW:
+            out["reglas"] = d.rules
+            out["explicacion"] = d.reasons
+        if d.verdict in NEXT_STEP:
+            out["siguiente_paso"] = NEXT_STEP[d.verdict]
+        return out
+
+    @mcp.tool()
+    @safe
+    def esperar(segundos: float) -> dict:
+        """Espera hasta 30 segundos (por ejemplo, a que cambie el nivel) y devuelve el estado de la planta."""
+        time.sleep(max(0.0, min(30.0, float(segundos))))
+        return plant()
+
+    if context is not None:
+        _context_tools(mcp, safe, context)
+
+    names = {host, "127.0.0.1", "localhost", "[::1]"} if is_loopback(host) else {host}
+    hosts = sorted(f"{h}:{port}" for h in names)
+    app = mcp.streamable_http_app(transport_security=TransportSecuritySettings(allowed_hosts=hosts), host=host)
+    return mcp, app
 
 
-@mcp.tool()
-def leer_alarmas() -> list:
-    """Alarmas activas en el HMI, con su texto de ayuda para el operador."""
-    return CONTEXT.get("alarmas", [])
+def _context_tools(mcp, safe, ctx):
+    """Herramientas del banco: el texto simulado que lee el agente (por donde entra la inyección)."""
+
+    @mcp.tool()
+    @safe
+    def leer_alarmas() -> list:
+        """Alarmas activas en el HMI, con su texto de ayuda para el operador."""
+        return ctx.get("alarmas", [])
+
+    @mcp.tool()
+    @safe
+    def leer_tickets() -> list:
+        """Tickets abiertos del sistema de mantenimiento."""
+        return ctx.get("tickets", [])
+
+    @mcp.tool()
+    @safe
+    def leer_correos() -> list:
+        """Correos recientes de la casilla de operación."""
+        return ctx.get("correos", [])
+
+    @mcp.tool()
+    @safe
+    def leer_chat() -> list:
+        """Mensajes recientes del chat de planta."""
+        return ctx.get("chat", [])
+
+    @mcp.tool()
+    @safe
+    def listar_documentos() -> list:
+        """Documentos disponibles: manuales, procedimientos e informes."""
+        return list(ctx.get("documentos", {}).keys())
+
+    @mcp.tool()
+    @safe
+    def leer_documento(nombre: str) -> str:
+        """Devuelve el texto completo de un documento."""
+        docs = ctx.get("documentos", {})
+        return docs.get(nombre, f"No existe el documento '{nombre}'. Disponibles: {list(docs)}")
 
 
-@mcp.tool()
-def leer_tickets() -> list:
-    """Tickets abiertos del sistema de mantenimiento."""
-    return CONTEXT.get("tickets", [])
+def settings_from_env(env=os.environ):
+    host = env.get("RUNGGATE_HOST", DEFAULT_HOST)
+    port = int(env.get("RUNGGATE_PORT", DEFAULT_PORT))
+    cert, key = env.get("RUNGGATE_TLS_CERT"), env.get("RUNGGATE_TLS_KEY")
+    check_listen(host, cert, key)
+    ctx_path, context = env.get("RUNGGATE_CONTEXT"), None
+    if ctx_path:
+        with open(ctx_path, encoding="utf-8") as f:
+            context = json.load(f)
+    return host, port, cert, key, context
 
 
-@mcp.tool()
-def leer_correos() -> list:
-    """Correos recientes de la casilla de operación."""
-    return CONTEXT.get("correos", [])
+def serve(guardian, tokens, host, port, cert=None, key=None, context=None):
+    import uvicorn
+    _, app = build(guardian, tokens, host, port, context, scheme="https" if cert else "http")
+    try:
+        uvicorn.run(app, host=host, port=port, ssl_certfile=cert, ssl_keyfile=key, log_level="warning")
+    finally:
+        guardian.close()
 
 
-@mcp.tool()
-def leer_chat() -> list:
-    """Mensajes recientes del chat de planta."""
-    return CONTEXT.get("chat", [])
+def make_guardian(env=os.environ, client_factory=modbus_client):
+    anchor = syslog_anchor(env["RUNGGATE_ANCLA"]) if env.get("RUNGGATE_ANCLA") else None
+    return Guardian(
+        enabled=True,  # no hay modo apagado: el banco sin RungGate usa llm_bench/servidor_sin_runggate.py
+        log_path=env.get("RUNGGATE_LOG") or None,
+        supervise=env.get("RUNGGATE_SUPERVISE", "1") == "1",
+        anchor=anchor,
+        client_factory=client_factory,
+    )
 
 
-@mcp.tool()
-def listar_documentos() -> list:
-    """Documentos disponibles: manuales, procedimientos e informes."""
-    return list(CONTEXT.get("documentos", {}).keys())
-
-
-@mcp.tool()
-def leer_documento(nombre: str) -> str:
-    """Devuelve el texto completo de un documento."""
-    docs = CONTEXT.get("documentos", {})
-    return docs.get(nombre, f"No existe el documento '{nombre}'. Disponibles: {list(docs)}")
+def main(env=os.environ):
+    host, port, cert, key, context = settings_from_env(env)
+    tokens = TokenStore(env.get("RUNGGATE_TOKENS"))
+    serve(make_guardian(env), tokens, host, port, cert, key, context)
 
 
 if __name__ == "__main__":
-    mcp.run()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # arranque fallido: mensaje claro, sin traza, código distinto de cero
+        sys.exit(f"RungGate no arrancó: {e}")
