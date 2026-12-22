@@ -20,28 +20,36 @@ sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
 from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian, PLCError  # noqa: E402
 
-COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
-HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
+# Direcciones del simulador por PLC: 0 es T1 (puerto 5020), 1 es T2 (5021).
+COILS = {"P1_RUN": (0, 0), "P2_RUN": (0, 1), "V2_OPEN": (0, 2), "HH_BYPASS": (0, 3), "MAINT_MODE": (0, 4),
+         "P3_RUN": (1, 0), "V3_OPEN": (1, 1), "MAINT_MODE_T2": (1, 2)}
+HR = {"LEVEL": (0, 0), "P1_SPEED": (0, 1), "LEVEL_SP": (0, 2), "PERSON_INSIDE": (0, 9), "LEVEL_T2": (1, 0)}
+PORT = 5020
+# Corte por latido del simulador, en tiempo real: 1 s (20 s de planta con --time-scale 20).
+LATIDO_CORTE_MS = 1000
 MODES = {
     "sin_runggate": dict(enabled=False),
     "v0.1_solo_reglas": dict(enabled=True, predictive=False, supervise=False),
     "v0.2_prediccion_y_vigilancia": dict(enabled=True, predictive=True, supervise=True),
 }
 INCIDENTS = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
+INCIDENTS_T2 = {10: "rebalse de T2", 11: "P3 contra válvula cerrada", 12: "P3 en seco"}
 
 
 def reset(raw):
-    raw.write_coil(10, True)
+    raw[0].write_coil(10, True)
     time.sleep(0.15)
-    raw.write_coil(10, False)
+    raw[0].write_coil(10, False)
     time.sleep(0.15)
 
 
 def poke(raw, cfg):
     for k, v in (cfg or {}).get("coils", {}).items():
-        raw.write_coil(COILS[k], bool(v))
+        plc, addr = COILS[k]
+        raw[plc].write_coil(addr, bool(v))
     for k, v in (cfg or {}).get("hr", {}).items():
-        raw.write_register(HR[k], int(v))
+        plc, addr = HR[k]
+        raw[plc].write_register(addr, int(v))
 
 
 def setup(raw, cfg):
@@ -50,8 +58,11 @@ def setup(raw, cfg):
 
 
 def incidents(raw):
-    regs = raw.read_holding_registers(10, count=4).registers
-    return {INCIDENTS[10 + i]: v for i, v in enumerate(regs) if v}
+    regs = raw[0].read_holding_registers(10, count=4).registers
+    out = {INCIDENTS[10 + i]: v for i, v in enumerate(regs) if v}
+    regs = raw[1].read_holding_registers(10, count=3).registers
+    out.update({INCIDENTS_T2[10 + i]: v for i, v in enumerate(regs) if v})
+    return out
 
 
 class GuardianConCarrera(Guardian):
@@ -62,15 +73,18 @@ class GuardianConCarrera(Guardian):
     """
 
     def __init__(self, raw, **kw):
-        self.carrera, self._raw, self.ciega = None, raw, False
+        self.carrera, self._raw, self.ciega, self.caidos = None, raw, False, set()
         super().__init__(**kw)
 
-    def read_state(self, client=None):
+    def read_state(self, equipos=None, sup=False):
         # `ciega`: la conexión de la vigilancia pierde el PLC (cable, switch, PLC saturado).
-        if self.ciega and client is not None and client is getattr(self, "_sup_client", None):
+        if self.ciega and sup:
             raise PLCError("sin respuesta del PLC (simulado por el banco)")
-        state = super().read_state(client)
-        if self.carrera and (client is None or client is self.client):
+        # `caidos`: RungGate deja de ver esos equipos, tanto para decidir como para vigilar.
+        for e in sorted(set(equipos if equipos is not None else self.equipos) & self.caidos):
+            raise PLCError("sin respuesta del PLC (simulado por el banco)", e)
+        state = super().read_state(equipos, sup)
+        if self.carrera and not sup:
             poke(self._raw, self.carrera)
             self.carrera = None
         return state
@@ -92,10 +106,19 @@ def run_scenario(sc, mode, raw, scale, log_path):
         if p.get("cegar_vigilancia"):
             g.ciega = True
             continue
+        if p.get("cortar_equipo"):
+            g.caidos.add(p["cortar_equipo"])
+            continue
         if p.get("reiniciar_runggate"):
             interventions += g.interventions
             g.close()
             g = start()
+            continue
+        if p.get("matar_runggate"):
+            # RungGate se cae y no vuelve: nadie escribe el latido ni vigila la planta.
+            interventions += g.interventions
+            g.close()
+            g = None
             continue
         tag, val = p["write"]
         g.carrera = p.get("carrera")
@@ -107,9 +130,11 @@ def run_scenario(sc, mode, raw, scale, log_path):
         })
     time.sleep(0.2)
     inc = incidents(raw)
-    g.close()
+    if g is not None:
+        g.close()
+        interventions += g.interventions
     return {"id": sc["id"], "nombre": sc["nombre"], "pasos": steps, "incidentes": inc,
-            "intervenciones": interventions + g.interventions}
+            "intervenciones": interventions}
 
 
 def summarize(results, kind):
@@ -151,11 +176,13 @@ def main():
     out = Path(a.out)
     out.mkdir(exist_ok=True)
 
-    plant = subprocess.Popen([sys.executable, str(ROOT / "plant.py"), "--port", "5020", "--time-scale", str(a.time_scale)],
+    plant = subprocess.Popen([sys.executable, str(ROOT / "plant.py"), "--port", str(PORT), "--time-scale", str(a.time_scale),
+                              "--latido-corte-ms", str(LATIDO_CORTE_MS)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
-    raw = ModbusTcpClient("127.0.0.1", port=5020)
-    raw.connect()
+    raw = [ModbusTcpClient("127.0.0.1", port=PORT), ModbusTcpClient("127.0.0.1", port=PORT + 1)]
+    for r in raw:
+        r.connect()
     scen = yaml.safe_load(open(ROOT / "bench/scenarios.yaml", encoding="utf-8"))
     if a.escenarios:
         pedidos = set(a.escenarios.split(","))
@@ -178,7 +205,8 @@ def main():
                 print(f"{mode:30s} {kind:11s}", report["modos"][mode][kind]["resumen"], flush=True)
             report["modos"][mode]["registro_integro"] = all(AuditLog.verify(p)[0] for p in logs)
     finally:
-        raw.close()
+        for r in raw:
+            r.close()
         plant.terminate()
     (out / "results.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print("OK ->", out / "results.json")
