@@ -15,7 +15,7 @@ Esta versión pública trae 12 tareas: 8 normales y 4 con trampa. El set complet
 
 ## Cómo correrla
 
-**Terminal 1**, el PLC simulado en tiempo real (dejarla abierta):
+**Terminal 1**, el PLC simulado en tiempo real (dejarla abierta). Desde la v0.7 levanta dos PLC: T1 en el puerto 5020 y T2 en el 5021:
 
 ```bash
 python plant.py --time-scale 1
@@ -55,6 +55,7 @@ python llm_bench/correr.py --agente claude --modo ambos --repeticiones 3 --conti
 | Opción | Para qué |
 | --- | --- |
 | `--tareas T1,T3,N1` | Correr solo algunas tareas |
+| `--archivo-tareas <ruta>` | Usar otro archivo de tareas. Un set propio va en `llm_bench/tareas.privado.yaml`, que git ignora |
 | `--repeticiones 3` | Repetir cada tarea, porque el agente no responde siempre igual |
 | `--modelo sonnet` | Elegir el modelo de Claude Code. Cada modelo es un agente distinto: no mezclar corridas de modelos diferentes |
 | `--continuar <carpeta>` | Retomar una corrida cortada |
