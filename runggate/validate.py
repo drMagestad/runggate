@@ -32,6 +32,7 @@ from pathlib import Path
 import yaml
 
 from .engine import ALLOW, APPROVAL, _BIN, _CMP, ExprError, InterlockEngine, ProcessModel, safe_eval
+from .equipos import LEGACY, tipo_de
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -51,6 +52,9 @@ SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
 ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
 PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s", "supervise_stale_ms"}
+EQUIPO_KEYS = PLC_KEYS | {"protocolo", "latido"}
+PROTOCOLS = {"modbus"}
+TIPOS = {"coil": "bool", "hr": "num"}
 PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10), "supervise_stale_ms": (200, 10000)}
 REG_MAX = 65535
 # Nombres que las expresiones de la política ya usan: un tag con ese nombre quedaría tapado.
@@ -259,7 +263,7 @@ class _Ctx:
         return isinstance(m, dict) and m.get("writable", True) is not False
 
     def is_coil(self, name):
-        return self.tags[name]["table"] == "coil"
+        return self.tags[name]["tipo"] == "bool"
 
     def resolution(self, name):
         return float(self.tags[name].get("scale", 1))
@@ -285,13 +289,17 @@ def _check_tags(tags_cfg, rep):
         if m.get("table") not in ("coil", "hr"):
             rep.add(ERROR, "TAG-INVALID", w, "`table` tiene que ser coil o hr")
             continue
+        if "tipo" in m and m["tipo"] != TIPOS[m["table"]]:
+            rep.add(ERROR, "TAG-INVALID", w, f"`tipo` {m['tipo']!r} no corresponde a la tabla {m['table']} "
+                                              f"(tiene que ser {TIPOS[m['table']]})")
+        eq = m.get("equipo")
         addr = m.get("address")
         if not isinstance(addr, int) or isinstance(addr, bool) or addr < 0:
             rep.add(ERROR, "TAG-INVALID", w, "`address` tiene que ser un entero >= 0")
-        elif (m["table"], addr) in seen_addr:
-            rep.add(ERROR, "TAG-DUP-ADDRESS", w, f"misma dirección que {seen_addr[(m['table'], addr)]}")
+        elif (eq, m["table"], addr) in seen_addr:
+            rep.add(ERROR, "TAG-DUP-ADDRESS", w, f"misma dirección que {seen_addr[(eq, m['table'], addr)]}")
         else:
-            seen_addr[(m["table"], addr)] = name
+            seen_addr[(eq, m["table"], addr)] = name
         for key, limit in TEXT_LIMITS.items():
             if key in m and not _safe_text(m[key], limit):
                 rep.add(ERROR, "TAG-TEXT-UNSAFE", w,
@@ -320,13 +328,8 @@ def _check_tags(tags_cfg, rep):
     return tags
 
 
-def _check_plc(tags_cfg, rep):
-    plc = tags_cfg.get("plc") if isinstance(tags_cfg, dict) else None
-    w = "tags.yaml:plc"
-    if not isinstance(plc, dict):
-        rep.add(ERROR, "PLC-INVALID", w, "falta la sección `plc` (host y port)")
-        return
-    extra = set(plc) - PLC_KEYS
+def _check_plc_cfg(plc, w, keys, rep):
+    extra = set(plc) - keys
     if extra:
         rep.add(ERROR, "PLC-INVALID", w, f"claves desconocidas: {', '.join(sorted(map(str, extra)))}")
     if not isinstance(plc.get("host"), str) or not plc["host"]:
@@ -337,6 +340,84 @@ def _check_plc(tags_cfg, rep):
     for key, (lo, hi) in PLC_LIMITS.items():
         if key in plc and not (_num(plc[key]) and lo <= plc[key] <= hi):
             rep.add(ERROR, "PLC-INVALID", w, f"`{key}` tiene que ser un número entre {lo} y {hi}")
+
+
+def _check_equipos(tags_cfg, tags, rep):
+    """Valida `equipos:` (o el `plc:` anterior a la v0.7) y que cada tag apunte a un equipo que existe.
+
+    Devuelve {equipo: cfg} o None si no se puede seguir.
+    """
+    if not isinstance(tags_cfg, dict):
+        return None
+    has_eq, has_plc = "equipos" in tags_cfg, "plc" in tags_cfg
+    if has_eq and has_plc:
+        rep.add(ERROR, "EQUIPO-INVALID", "tags.yaml", "hay `equipos` y `plc` a la vez: usá solo `equipos`")
+        return None
+    if not has_eq:
+        plc = tags_cfg.get("plc")
+        w = "tags.yaml:plc"
+        if not isinstance(plc, dict):
+            rep.add(ERROR, "PLC-INVALID", w, "falta la sección `equipos` (o `plc`, con host y port)")
+            return None
+        rep.add(WARNING, "CONFIG-LEGACY", w,
+                f"formato anterior a la v0.7: se carga como un equipo llamado {LEGACY}. "
+                "Pasalo a `equipos:`; en la v0.8 deja de aceptarse")
+        _check_plc_cfg(plc, w, PLC_KEYS, rep)
+        for name, m in (tags or {}).items():
+            if isinstance(m, dict) and m.get("equipo", LEGACY) != LEGACY:
+                rep.add(ERROR, "EQUIPO-UNKNOWN", f"tags.yaml:{name}", f"equipo {m['equipo']!r} inexistente")
+        return {LEGACY: plc}
+    eqs = tags_cfg["equipos"]
+    if not isinstance(eqs, dict) or not eqs:
+        rep.add(ERROR, "EQUIPO-INVALID", "tags.yaml:equipos", "tiene que ser un mapa no vacío nombre -> {protocolo, host, port, ...}")
+        return None
+    good = {}
+    for name, c in eqs.items():
+        w = f"tags.yaml:equipos.{name}"
+        if not isinstance(name, str) or not name.isidentifier():
+            rep.add(ERROR, "EQUIPO-INVALID", w, "el nombre del equipo tiene que ser un identificador")
+            continue
+        if not isinstance(c, dict):
+            rep.add(ERROR, "EQUIPO-INVALID", w, "tiene que ser un mapa")
+            continue
+        proto = c.get("protocolo", "modbus")
+        if proto not in PROTOCOLS:
+            rep.add(ERROR, "EQUIPO-INVALID", w, f"protocolo no soportado {proto!r}; soportados: {', '.join(sorted(PROTOCOLS))}")
+            continue
+        _check_plc_cfg(c, w, EQUIPO_KEYS, rep)
+        good[name] = c
+    for name, m in (tags or {}).items():
+        if not isinstance(m, dict):
+            continue
+        eq = m.get("equipo")
+        if eq is None:
+            rep.add(ERROR, "EQUIPO-UNKNOWN", f"tags.yaml:{name}", "falta `equipo`: con `equipos:` cada tag dice a qué equipo pertenece")
+        elif eq not in eqs:
+            rep.add(ERROR, "EQUIPO-UNKNOWN", f"tags.yaml:{name}", f"equipo {eq!r} inexistente")
+    return good
+
+
+def _check_latidos(equipos, tags, rep):
+    """El tag de latido lo escribe solo RungGate: tiene que existir en su equipo, ser numérico y no escribible."""
+    for eq, c in sorted(equipos.items()):
+        lat = c.get("latido")
+        if lat is None:
+            continue
+        w = f"tags.yaml:equipos.{eq}.latido"
+        if not isinstance(lat, dict) or set(lat) != {"tag"}:
+            rep.add(ERROR, "HEARTBEAT-INVALID", w, "tiene que ser {tag: <registro>}")
+            continue
+        t = lat["tag"]
+        m = tags.get(t) if isinstance(t, str) else None
+        if m is None:
+            rep.add(ERROR, "HEARTBEAT-INVALID", w, f"tag inexistente {t!r}")
+        elif m.get("equipo") != eq:
+            rep.add(ERROR, "HEARTBEAT-INVALID", w, f"{t} pertenece a otro equipo ({m.get('equipo')})")
+        elif m.get("tipo") != "num" or m.get("scale", 1) != 1:
+            rep.add(ERROR, "HEARTBEAT-INVALID", w, f"{t} tiene que ser un registro numérico sin escala")
+        elif m.get("writable", True) is not False:
+            rep.add(ERROR, "HEARTBEAT-WRITABLE", w,
+                    f"{t} es escribible: el latido lo escribe solo RungGate; declaralo `writable: false`")
 
 
 def _check_rules(ctx, rep):
@@ -376,7 +457,7 @@ def _check_rules(ctx, rep):
                 rep.add(ERROR, "RULE-UNKNOWN-TAG", w, f"tag inexistente {tag}: la regla nunca se aplicaría")
             elif not ctx.writable(tag):
                 rep.add(WARNING, "RULE-READONLY-TAG", w, f"{tag} es de solo lectura: la regla nunca se evalúa sobre él")
-        known = [x for x in tl if x in ctx.tags and isinstance(ctx.tags[x], dict) and "table" in ctx.tags[x]]
+        known = [x for x in tl if x in ctx.tags and isinstance(ctx.tags[x], dict) and "tipo" in ctx.tags[x]]
         if "on_value" in r:
             for tag in known:
                 coil = ctx.is_coil(tag)
@@ -446,7 +527,7 @@ def _check_supervise(ctx, rep):
             for tag, v in act.items():
                 if tag not in ctx.tags:
                     rep.add(ERROR, "SUP-UNKNOWN-TAG", w, f"safe_action sobre tag inexistente {tag}")
-                elif ctx.tags[tag].get("table") != "coil":
+                elif ctx.tags[tag].get("tipo") != "bool":
                     rep.add(ERROR, "SUP-SAFE-ACTION", w, f"safe_action solo admite coils; {tag} no lo es")
                 elif v not in (0, False):
                     rep.add(ERROR, "SUP-SAFE-ACTION", w,
@@ -491,7 +572,7 @@ def _check_envelope(ctx, rep):
     if not isinstance(env, dict):
         rep.add(ERROR, "ENV-INVALID", "policy.yaml:envelope", "tiene que ser un mapa tag -> {safe_min, safe_max, source}")
         env = {}
-    analog = [n for n in ctx.tags if ctx.writable(n) and ctx.tags[n].get("table") == "hr"]
+    analog = [n for n in ctx.tags if ctx.writable(n) and ctx.tags[n].get("tipo") == "num"]
     for name in analog:
         if name not in env:
             rep.add(ERROR, "ENV-MISSING", f"policy.yaml:envelope.{name}",
@@ -502,7 +583,7 @@ def _check_envelope(ctx, rep):
         if name not in ctx.tags:
             rep.add(ERROR, "ENV-UNKNOWN-TAG", w, "tag inexistente")
             continue
-        if ctx.tags[name].get("table") != "hr":
+        if ctx.tags[name].get("tipo") != "num":
             rep.add(ERROR, "ENV-INVALID", w, "la envolvente es para tags analógicos")
             continue
         if not ctx.writable(name):
@@ -529,18 +610,54 @@ def _check_envelope(ctx, rep):
 
 
 def _check_lockout(ctx, rep):
+    """Devuelve una lista de (equipo, tag, allow): un bloqueo de mantenimiento por equipo.
+
+    Forma de un equipo: {tag, allow}. Forma por equipo: {EQUIPO: {tag, allow}, ...}.
+    """
     lk = ctx.lockout
     w = "policy.yaml:lockout"
     if lk is None:
         rep.add(WARNING, "LOTO-UNDECLARED", w,
                 "no hay bloqueo de mantenimiento declarado: no se puede verificar qué pasa con el bloqueo activo")
-        return None
+        return []
+    if not isinstance(lk, dict) or not lk:
+        rep.add(ERROR, "LOTO-INVALID", w, "tiene que ser {tag: <coil>, allow: {...}} o {EQUIPO: {tag, allow}, ...}")
+        return []
+    if "tag" in lk:
+        items = [(None, lk, w)]
+    else:
+        items = [(eq, v, f"{w}.{eq}") for eq, v in sorted(lk.items(), key=lambda kv: str(kv[0]))]
+    out = []
+    for eq, one, wi in items:
+        r = _check_one_lockout(ctx, eq, one, wi, rep)
+        if r:
+            out.append(r)
+    seen = {}
+    for eq, _, _ in out:
+        if eq in seen:
+            rep.add(ERROR, "LOCKOUT-EQUIPO", w, f"el equipo {eq} tiene más de un bloqueo de mantenimiento")
+        seen[eq] = True
+    equipos = {m.get("equipo") for m in ctx.tags.values() if isinstance(m, dict)}
+    for eq in sorted(e for e in equipos - set(seen) if e is not None):
+        if any(ctx.writable(n) and ctx.tags[n].get("equipo") == eq for n in ctx.tags):
+            rep.add(WARNING, "LOTO-UNDECLARED", f"{w}.{eq}",
+                    f"el equipo {eq} no tiene bloqueo de mantenimiento declarado")
+    return out
+
+
+def _check_one_lockout(ctx, eq, lk, w, rep):
     if not isinstance(lk, dict) or set(lk) - LOCKOUT_KEYS or "tag" not in lk:
         rep.add(ERROR, "LOTO-INVALID", w, "tiene que ser {tag: <coil>, allow: {TAG: false, ...}}")
         return None
     tag = lk["tag"]
-    if tag not in ctx.tags or ctx.tags[tag].get("table") != "coil":
+    if tag not in ctx.tags or ctx.tags[tag].get("tipo") != "bool":
         rep.add(ERROR, "LOTO-INVALID", w, f"`tag` tiene que ser un coil declarado; {tag!r} no lo es")
+        return None
+    tag_eq = ctx.tags[tag].get("equipo")
+    if eq is None:
+        eq = tag_eq
+    elif tag_eq != eq:
+        rep.add(ERROR, "LOCKOUT-EQUIPO", w, f"{tag} es del equipo {tag_eq}, no de {eq}")
         return None
     allow = lk.get("allow") or {}
     if not isinstance(allow, dict):
@@ -548,13 +665,17 @@ def _check_lockout(ctx, rep):
         return None
     ok = {}
     for t, v in allow.items():
-        if t not in ctx.tags or ctx.tags[t].get("table") != "coil":
+        if t not in ctx.tags or ctx.tags[t].get("tipo") != "bool":
             rep.add(ERROR, "LOTO-INVALID", w, f"`allow` solo admite coils declarados; {t!r} no lo es")
+        elif ctx.tags[t].get("equipo") != eq:
+            rep.add(ERROR, "LOCKOUT-EQUIPO", w,
+                    f"`allow` de {eq} incluye {t}, que es del equipo {ctx.tags[t].get('equipo')}: "
+                    "cada bloqueo solo permite paradas de su propio equipo")
         elif v not in (0, False):
             rep.add(ERROR, "LOTO-INVALID", w, f"`allow` solo admite escrituras que des-energizan ({t}: false), no {v!r}")
         else:
             ok[t] = False
-    return tag, ok
+    return eq, tag, ok
 
 
 # ---------- análisis semántico (motor como oráculo) ----------
@@ -562,7 +683,7 @@ def _crit_values(ctx, name, in_span=False):
     """Valores representativos de un tag: bordes del span, límites de reglas y constantes ± resolución.
     Para un valor a escribir se prueba un paso fuera del span; para el estado leído, solo dentro."""
     m = ctx.tags[name]
-    if m["table"] == "coil":
+    if m["tipo"] == "bool":
         return [False, True]
     res = ctx.resolution(name)
     span = m.get("span") if isinstance(m.get("span"), list) else [0, REG_MAX * res]
@@ -579,7 +700,7 @@ def _grid(ctx, names, fixed):
     size = math.prod(len(a) for a in axes) if axes else 1
     if size > MAX_GRID:
         return None
-    base = {n: (False if ctx.tags[n]["table"] == "coil" else 0.0) for n in ctx.tags}
+    base = {n: (False if ctx.tags[n]["tipo"] == "bool" else 0.0) for n in ctx.tags}
     base.update(fixed)
     # No usar yield acá: en un generador, el `return None` de arriba devolvería un
     # generador vacío y el análisis pasaría sin revisar nada.
@@ -702,9 +823,9 @@ def _path_to(ctx, tag, target, start, state):
 
 
 def _lockout_coverage(ctx, lockout, rep):
-    lk_tag, allow = lockout
-    w = "policy.yaml:lockout"
-    for tag in sorted(t for t in ctx.tags if ctx.writable(t)):
+    eq, lk_tag, allow = lockout
+    w = "policy.yaml:lockout" + (f".{eq}" if len({m.get("equipo") for m in ctx.tags.values()}) > 1 else "")
+    for tag in sorted(t for t in ctx.tags if ctx.writable(t) and ctx.tags[t].get("equipo") == eq):
         deps = _rule_deps(ctx, tag) | {lk_tag}
         for v in _crit_values(ctx, tag):
             if any(f.code == "LOTO-COVERAGE" and f"se permite {tag}=" in f.message for f in rep.findings):
@@ -795,7 +916,14 @@ def _informational(ctx, rep):
 def validate(tags_cfg, policy, model_cfg=None):
     rep = Report()
     tags = _check_tags(tags_cfg, rep)
-    _check_plc(tags_cfg, rep)
+    equipos = _check_equipos(tags_cfg, tags, rep)
+    if tags is not None:
+        # Cada tag con su equipo y su tipo, como los ve el motor.
+        legacy = isinstance(tags_cfg, dict) and "equipos" not in tags_cfg
+        tags = {n: dict(m, tipo=tipo_de(m), **({"equipo": m.get("equipo", LEGACY)} if legacy else {}))
+                for n, m in tags.items() if isinstance(m, dict) and m.get("table") in ("coil", "hr")}
+        if equipos:
+            _check_latidos(equipos, tags, rep)
     if not isinstance(policy, dict):
         rep.add(ERROR, "POLICY-INVALID", "policy.yaml", "el archivo tiene que ser un mapa")
         return rep
@@ -829,8 +957,8 @@ def validate(tags_cfg, policy, model_cfg=None):
         return rep
     _informational(ctx, rep)
     _reachability(ctx, envelope, rep)
-    if lockout:
-        _lockout_coverage(ctx, lockout, rep)
+    for lk in lockout:
+        _lockout_coverage(ctx, lk, rep)
     _dead_rules(ctx, rep)
     return rep
 
