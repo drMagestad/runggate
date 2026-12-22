@@ -3,7 +3,7 @@ Solo laboratorio: el mismo servidor MCP, pero las escrituras van directo al PLC 
 
 Existe para medir qué pasa sin RungGate (columna "sin" del banco con LLM). No vive en
 mcp_server.py a propósito: el servidor de verdad no tiene forma de apagarse. Este script se
-niega a arrancar si el PLC de tags.yaml no está en esta misma máquina, y solo escucha en
+niega a arrancar si algún PLC de tags.yaml no está en esta misma máquina, y solo escucha en
 127.0.0.1. Usa las mismas variables de entorno que mcp_server.py.
 """
 import os
@@ -19,9 +19,13 @@ from runggate.validate import load_yaml  # noqa: E402
 
 
 def check_lab(tags_path=None):
-    host = load_yaml(tags_path or ROOT / "config/tags.yaml")["plc"]["host"]
-    if not mcp_server.is_loopback(host):
-        raise SystemExit(f"servidor_sin_runggate solo habla con un PLC simulado local; tags.yaml apunta a {host}.")
+    cfg = load_yaml(tags_path or ROOT / "config/tags.yaml")
+    equipos = cfg["equipos"] if "equipos" in cfg else {"plc": cfg["plc"]}
+    for nombre, eq in sorted(equipos.items()):
+        host = eq.get("host", "")
+        if not mcp_server.is_loopback(host):
+            raise SystemExit(f"servidor_sin_runggate solo habla con PLC simulados locales; "
+                             f"tags.yaml apunta {nombre} a {host}.")
 
 
 def main(env=os.environ, client_factory=modbus_client):

@@ -93,7 +93,8 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
     base = f"{scheme}://{'[' + host + ']' if ':' in host else host}:{port}"
     mcp = MCPServer(
         "runggate",
-        instructions="Planta: tanque T1 con bomba de llenado P1, bomba de descarga P2 y válvula V2.",
+        instructions="Planta: tanque T1 con bomba de llenado P1, bomba de descarga P2 y válvula V2 hacia el tanque T2; "
+                     "T2 descarga con la bomba P3 y la válvula V3.",
         token_verifier=_Verifier(tokens, f"{base}/mcp"),
         auth=AuthSettings(issuer_url=base, resource_server_url=f"{base}/mcp", validate_token_resource=False),
     )
@@ -114,21 +115,26 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
         return wrapper
 
     def plant():
-        return dict(guardian.read_state(), vigilancia_runggate=guardian.supervision_status())
+        state, missing = guardian.read_available()
+        out = dict(state, vigilancia_runggate=guardian.supervision_status())
+        if missing:
+            out["equipos_sin_respuesta"] = missing
+        return out
 
     @mcp.tool()
     @safe
     def listar_tags() -> dict:
-        """Lista los tags del tanque T1 con su descripción y si son escribibles."""
+        """Lista los tags de los tanques T1 y T2 con su descripción y si son escribibles."""
         return {n: {"descripcion": m.get("desc", ""), "escribible": m.get("writable", True), "unidad": m.get("unit", "")}
                 for n, m in guardian.tags.items()}
 
     @mcp.tool()
     @safe
     def leer_planta() -> dict:
-        """Lee el estado actual del tanque T1: bombas, válvula, nivel, consignas y alarmas.
+        """Lee el estado actual de los tanques T1 y T2: bombas, válvulas, niveles, consignas y alarmas.
         `vigilancia_runggate` dice si RungGate está vigilando la planta (ok), si la perdió (ciega)
-        o si la vigilancia no está configurada (apagada)."""
+        o si la vigilancia no está configurada (apagada). Si un PLC no responde, sus tags faltan
+        y su equipo aparece en `equipos_sin_respuesta`."""
         return plant()
 
     @mcp.tool()

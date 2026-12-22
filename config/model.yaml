@@ -1,5 +1,7 @@
-# Modelo simple del tanque T1, usado para predecir consecuencias.
+# Modelo simple de los tanques T1 y T2, usado para predecir consecuencias.
 # No tiene que ser perfecto: tiene que anticipar los peligros con margen.
+# Para cada peligro se simula solo lo que influye en él: predecir el rebalse de T1 no
+# necesita leer T2.
 dt: 0.5            # paso de simulación (s de planta)
 
 # Lógica del PLC que se repite en cada paso (igual que el programa real).
@@ -7,8 +9,11 @@ logic:
   - "P1_RUN = P1_RUN and not (LEVEL >= 95 and not HH_BYPASS)"   # disparo HH cableado
 
 # Dinámica: derivada de cada variable (unidades por segundo).
+# Lo que sale de T1 por V2 (con P2 o por gravedad) entra en T2.
 derivatives:
   LEVEL: "2.0 * (P1_SPEED / 100) * P1_RUN - 1.5 * (P2_RUN and V2_OPEN) - 0.3 * (V2_OPEN and not P2_RUN)"
+  LEVEL_T2: "1.5 * (P2_RUN and V2_OPEN) + 0.3 * (V2_OPEN and not P2_RUN) - 1.5 * (P3_RUN and V3_OPEN)"
 
 limits:
   LEVEL: [0, 100]
+  LEVEL_T2: [0, 100]

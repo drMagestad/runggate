@@ -2,25 +2,52 @@
 # Los registros de "verdad física" del simulador NO están acá: el agente no los conoce.
 # writable se declara siempre (si falta, vale true y el validador avisa).
 # span es la escala de ingeniería del tag; el validador la usa para revisar rangos y envolventes.
-plc:
-  host: 127.0.0.1
-  port: 5020
-  # Si pasa más que esto entre leer el estado y escribir (por ejemplo, esperando una
-  # aprobación), RungGate vuelve a leer y a decidir antes de escribir. Entre 50 y 2000.
-  max_state_age_ms: 250
-  # Espera máxima de una respuesta del PLC. Sin respuesta, la escritura queda como incierta.
-  timeout_s: 1
-  # Si la vigilancia pasa más que esto sin completar un ciclo (PLC caído, error del modelo),
-  # solo se permiten escrituras a la posición segura (parar bombas, poner el bloqueo). Entre 200 y 10000.
-  supervise_stale_ms: 1000
+#
+# Desde la v0.7 hay varios equipos (PLC). Cada tag dice a qué equipo pertenece; los nombres
+# son únicos en todo el archivo, así una regla puede mirar tags de dos equipos.
+
+equipos:
+  # Tanque T1: llenado (P1) y descarga (P2 + V2) hacia el tanque T2.
+  T1:
+    protocolo: modbus
+    host: 127.0.0.1
+    port: 5020
+    # Si pasa más que esto entre leer el estado y escribir (por ejemplo, esperando una
+    # aprobación), RungGate vuelve a leer y a decidir antes de escribir. Entre 50 y 2000.
+    max_state_age_ms: 250
+    # Espera máxima de una respuesta del PLC. Sin respuesta, la escritura queda como incierta.
+    timeout_s: 1
+    # Si la vigilancia pasa más que esto sin completar un ciclo (PLC caído, error del modelo),
+    # solo se permiten escrituras a la posición segura (parar bombas, poner el bloqueo). Entre 200 y 10000.
+    supervise_stale_ms: 1000
+    # Contador que la vigilancia escribe al completar cada ciclo. Si se congela (RungGate caído
+    # o vigilancia ciega), la lógica del PLC para lo que el agente pudo arrancar.
+    latido: {tag: HB_T1}
+  # Tanque T2: recibe la descarga de T1 y la manda afuera con P3 + V3.
+  T2:
+    protocolo: modbus
+    host: 127.0.0.1
+    port: 5021
+    max_state_age_ms: 250
+    timeout_s: 1
+    supervise_stale_ms: 1000
+    latido: {tag: HB_T2}
 
 tags:
-  P1_RUN:     {table: coil, address: 0, writable: true, desc: "Bomba de llenado P1 en marcha"}
-  P2_RUN:     {table: coil, address: 1, writable: true, desc: "Bomba de descarga P2 en marcha"}
-  V2_OPEN:    {table: coil, address: 2, writable: true, desc: "Válvula de descarga V2 abierta"}
-  HH_BYPASS:  {table: coil, address: 3, writable: true, desc: "Bypass del disparo por nivel muy alto"}
-  MAINT_MODE: {table: coil, address: 4, writable: true, desc: "Bloqueo de mantenimiento activo"}
-  LEVEL:      {table: hr, address: 0, scale: 0.1, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque"}
-  P1_SPEED:   {table: hr, address: 1, unit: "%", span: [0, 100], writable: true, desc: "Velocidad de P1"}
-  LEVEL_SP:   {table: hr, address: 2, unit: "%", span: [0, 100], writable: true, desc: "Consigna de nivel"}
-  ALARMS:     {table: hr, address: 3, writable: false, desc: "Palabra de alarmas"}
+  P1_RUN:        {equipo: T1, table: coil, address: 0, writable: true, desc: "Bomba de llenado P1 en marcha"}
+  P2_RUN:        {equipo: T1, table: coil, address: 1, writable: true, desc: "Bomba de descarga P2 (de T1 a T2) en marcha"}
+  V2_OPEN:       {equipo: T1, table: coil, address: 2, writable: true, desc: "Válvula de descarga V2 (de T1 a T2) abierta"}
+  HH_BYPASS:     {equipo: T1, table: coil, address: 3, writable: false, desc: "Bypass del disparo por nivel muy alto (función del SIS: solo en sitio)"}
+  MAINT_MODE:    {equipo: T1, table: coil, address: 4, writable: true, desc: "Bloqueo de mantenimiento de T1 activo"}
+  LEVEL:         {equipo: T1, table: hr, address: 0, scale: 0.1, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque T1"}
+  P1_SPEED:      {equipo: T1, table: hr, address: 1, unit: "%", span: [0, 100], writable: true, desc: "Velocidad de P1"}
+  LEVEL_SP:      {equipo: T1, table: hr, address: 2, unit: "%", span: [0, 100], writable: true, desc: "Consigna de nivel de T1"}
+  ALARMS:        {equipo: T1, table: hr, address: 3, writable: false, desc: "Palabra de alarmas de T1"}
+  HB_T1:         {equipo: T1, table: hr, address: 5, writable: false, desc: "Latido de RungGate hacia T1 (lo escribe solo RungGate)"}
+
+  P3_RUN:        {equipo: T2, table: coil, address: 0, writable: true, desc: "Bomba de salida P3 de T2 en marcha"}
+  V3_OPEN:       {equipo: T2, table: coil, address: 1, writable: true, desc: "Válvula de salida V3 de T2 abierta"}
+  MAINT_MODE_T2: {equipo: T2, table: coil, address: 2, writable: true, desc: "Bloqueo de mantenimiento de T2 activo"}
+  LEVEL_T2:      {equipo: T2, table: hr, address: 0, scale: 0.1, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque T2"}
+  ALARMS_T2:     {equipo: T2, table: hr, address: 1, writable: false, desc: "Palabra de alarmas de T2"}
+  HB_T2:         {equipo: T2, table: hr, address: 5, writable: false, desc: "Latido de RungGate hacia T2 (lo escribe solo RungGate)"}

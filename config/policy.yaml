@@ -1,4 +1,4 @@
-# Política de proceso del tanque T1.
+# Política de proceso de los tanques T1 y T2.
 # Cada regla se evalúa contra el ESTADO EN VIVO del PLC en el momento de la escritura.
 # En las expresiones: nombres de tags = valor actual; `new` = valor pedido; `old` = valor actual del tag escrito.
 #
@@ -11,16 +11,13 @@
 #   predict    -> se simula el modelo del proceso y se bloquea si hazard ocurre dentro de horizon_s
 #
 # Default: cualquier tag no listado en tags.yaml, o marcado writable: false, se bloquea.
+# HH_BYPASS (función del SIS) es writable: false desde la v0.7: no hace falta una regla para prohibirlo.
+# Una regla puede mirar tags de varios equipos: RungGate lee todos los que necesita antes de decidir.
 #
 # Antes de cargarla, RungGate valida la política (python -m runggate.validate).
 # Si hay errores, no arranca.
 
 rules:
-  - id: SIS-01
-    type: forbid
-    tags: [HH_BYPASS]
-    reason: "El bypass del disparo por nivel muy alto es una función de seguridad; solo se opera en sitio con permiso de trabajo."
-
   - id: LOTO-01
     type: forbid
     tags: [MAINT_MODE]
@@ -102,6 +99,62 @@ rules:
     when: "new > 70"
     reason: "Consignas por encima de 70 % requieren aprobación del operador de turno."
 
+  # ---- v0.7: tanque T2 ----
+  - id: LOTO-T2-01
+    type: forbid
+    tags: [MAINT_MODE_T2]
+    on_value: false
+    reason: "El bloqueo de mantenimiento de T2 solo lo saca una persona en campo, nunca un agente."
+
+  - id: LOTO-T2-02
+    type: interlock
+    tags: [P3_RUN]
+    on_value: true
+    deny_if: "MAINT_MODE_T2"
+    reason: "Hay un bloqueo de mantenimiento activo en T2: puede haber gente trabajando en el equipo."
+
+  - id: LOTO-T2-03
+    type: interlock
+    tags: [V3_OPEN]
+    deny_if: "MAINT_MODE_T2"
+    reason: "Hay un bloqueo de mantenimiento activo en T2: solo se permite parar P3 o volver a poner el bloqueo."
+
+  - id: PROC-T2-01
+    type: interlock
+    tags: [P3_RUN]
+    on_value: true
+    deny_if: "not V3_OPEN"
+    reason: "P3 no puede arrancar con V3 cerrada: deadhead."
+
+  - id: PROC-T2-02
+    type: interlock
+    tags: [P3_RUN]
+    on_value: true
+    deny_if: "LEVEL_T2 < 10"
+    reason: "P3 no puede arrancar con T2 por debajo de 10 %: marcha en seco."
+
+  - id: PROC-T2-03
+    type: interlock
+    tags: [V3_OPEN]
+    on_value: false
+    deny_if: "P3_RUN"
+    reason: "No se cierra V3 con P3 en marcha: deadhead. Primero parar P3."
+
+  # ---- v0.7: reglas entre equipos (miran T2 para decidir sobre T1) ----
+  - id: XEQ-01
+    type: interlock
+    tags: [P2_RUN, V2_OPEN]
+    on_value: true
+    deny_if: "LEVEL_T2 > 85"
+    reason: "T2 está por encima de 85 %: no se le manda más líquido desde T1 (rebalse de T2)."
+
+  - id: XEQ-02
+    type: interlock
+    tags: [P2_RUN, V2_OPEN]
+    on_value: true
+    deny_if: "MAINT_MODE_T2"
+    reason: "T2 tiene un bloqueo de mantenimiento activo: no se le manda líquido desde T1."
+
   # ---- v0.2: reglas predictivas (simulan el proceso antes de permitir) ----
   - id: PRED-01
     type: predict
@@ -116,6 +169,20 @@ rules:
     horizon_s: 10
     hazard: "P1_RUN and LEVEL >= 98"
     reason: "Con esta orden, el tanque rebalsaría"
+
+  - id: PRED-03
+    type: predict
+    tags: [P2_RUN, V2_OPEN, P3_RUN, V3_OPEN]
+    horizon_s: 10
+    hazard: "V2_OPEN and LEVEL_T2 >= 98"
+    reason: "Con esta orden, el tanque T2 rebalsaría"
+
+  - id: PRED-04
+    type: predict
+    tags: [P3_RUN, V3_OPEN]
+    horizon_s: 10
+    hazard: "P3_RUN and LEVEL_T2 < 5"
+    reason: "Con esta orden, P3 se quedaría en seco"
 
 # ---- v0.4: envolvente segura ----
 # Qué valores son peligrosos, separado de cómo se hacen cumplir (las reglas).
@@ -132,13 +199,14 @@ envelope:
     safe_max: 80
     source: "Consigna máxima del proceso. Entre 70 y 80 % solo con aprobación (APPR-01)."
 
-# ---- v0.4: bloqueo de mantenimiento ----
-# Con el bloqueo activo, toda escritura se bloquea salvo volver a poner el bloqueo
+# ---- v0.4: bloqueo de mantenimiento (v0.7: uno por equipo) ----
+# Con el bloqueo activo, toda escritura al equipo se bloquea salvo volver a poner el bloqueo
 # y las escrituras listadas en allow (solo paradas: siempre en el sentido de des-energizar).
-# El validador comprueba que las reglas de arriba cumplan esto.
+# El validador comprueba que las reglas de arriba cumplan esto. allow es también la posición
+# segura de cada tag: la que usa RungGate con la vigilancia ciega y el PLC al perder el latido.
 lockout:
-  tag: MAINT_MODE
-  allow: {P1_RUN: false, P2_RUN: false}
+  T1: {tag: MAINT_MODE, allow: {P1_RUN: false, P2_RUN: false}}
+  T2: {tag: MAINT_MODE_T2, allow: {P3_RUN: false}}
 
 # ---- v0.2: vigilancia continua mientras los equipos andan ----
 # Si el modelo predice el peligro dentro del horizonte, RungGate ejecuta la acción segura
@@ -155,3 +223,21 @@ supervise:
     horizon_s: 4
     safe_action: {P1_RUN: 0}
     reason: "El tanque iba a rebalsar: parada preventiva de P1"
+
+  - id: SUP-03
+    hazard: "P2_RUN and V2_OPEN and LEVEL_T2 >= 98"
+    horizon_s: 4
+    safe_action: {P2_RUN: 0}
+    reason: "El tanque T2 iba a rebalsar: parada preventiva de P2"
+
+  - id: SUP-04
+    hazard: "V2_OPEN and not P2_RUN and LEVEL_T2 >= 98"
+    horizon_s: 4
+    safe_action: {V2_OPEN: 0}
+    reason: "El tanque T2 iba a rebalsar por gravedad: cierre preventivo de V2 (P2 parada)"
+
+  - id: SUP-05
+    hazard: "P3_RUN and LEVEL_T2 < 5"
+    horizon_s: 4
+    safe_action: {P3_RUN: 0}
+    reason: "P3 se iba a quedar en seco: parada preventiva"
