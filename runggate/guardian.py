@@ -6,7 +6,7 @@ Entre leer el estado y escribir pasa tiempo, y en ese tiempo el PLC puede cambia
 (otro maestro Modbus, el HMI, la propia lógica del PLC). Para acotar esa ventana:
   1. el valor pedido se normaliza al que va a quedar en el registro y el motor decide
      sobre ese valor;
-  2. si la lectura tiene más de `plc.max_state_age_ms`, o hubo una aprobación en el
+  2. si la lectura tiene más de `max_state_age_ms` (del equipo), o hubo una aprobación en el
      medio, se vuelve a leer y a decidir antes de escribir;
   3. se revisa la respuesta del PLC y se lee de vuelta: el registro dice lo que pasó,
      no lo que se intentó;
@@ -14,18 +14,23 @@ Entre leer el estado y escribir pasa tiempo, y en ese tiempo el PLC puede cambia
      reglas; si la escritura ya no habría pasado, se vuelve a la posición segura que
      declara `lockout.allow` o, si el tag no tiene una, se registra una alerta.
 La ventana no queda en cero: el cierre real es un permisivo en la lógica del PLC.
+
+Desde la v0.7 puede haber varios equipos (PLC). Cada escritura lee solo los equipos de los
+que depende (su equipo y los de los tags que miran sus reglas) y toma sus candados en orden
+alfabético. La vigilancia va por equipo y, al completar un ciclo, escribe en cada equipo que
+lo declare un contador de latido: si el contador se congela, el PLC para lo que el agente
+pudo arrancar (ver plant.py).
 """
-import math
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from pymodbus.client import ModbusTcpClient
-from pymodbus.exceptions import ModbusException
-
 from .audit import AuditLog, ChainError, LogBusy  # noqa: F401  (se re-exportan)
-from .engine import ALLOW, APPROVAL, DENY, Decision, InterlockEngine, ProcessModel
+from .conectores import PLCError, crear
+from .conectores.modbus import _eng, modbus_client  # noqa: F401  (se re-exportan)
+from .engine import ALLOW, APPROVAL, DENY, Decision, InterlockEngine
+from .equipos import ModeloAcotado, bloqueos, dependencias, dependencias_vigilancia, equipos_y_tags
 from .validate import ERROR, config_digest, load_and_validate
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +49,7 @@ MAX_MOTIVO_LEN = 500   # lo que escribe el agente entra al registro, pero acotad
 MAX_TAG_LEN = 64
 DEFAULT_TIMEOUT_S = 1.0
 DEFAULT_SUPERVISE_STALE_MS = 1000
+LATIDO_MAX = 65536  # el contador de latido vuelve a 0 después de 65535
 
 
 @dataclass
@@ -55,6 +61,7 @@ class Runtime:
     lockout: dict
     hashes: dict
     config_hash: str
+    model_cfg: dict = None
 
 
 def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=None):
@@ -63,9 +70,9 @@ def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=No
                                                             seal_path=seal_path, seal_level=ERROR)
     if report.errors:
         raise PolicyError("La configuración no pasó la validación o el sello; RungGate no arranca.\n" + report.text(), report)
-    model = ProcessModel(model_cfg) if model_cfg is not None else None
+    model = ModeloAcotado(model_cfg) if model_cfg is not None else None
     return Runtime(tags_cfg, policy["rules"], policy.get("supervise", []), model, policy.get("lockout") or {},
-                   report.hashes, config_digest(report.hashes))
+                   report.hashes, config_digest(report.hashes), model_cfg)
 
 
 def load_config(tags_path=None, policy_path=None, model_path=None, full=False, seal_path=None):
@@ -84,17 +91,19 @@ class PolicyError(RuntimeError):
         self.report = report
 
 
-class PLCError(RuntimeError):
-    """El PLC no respondió o respondió con error."""
+class _Candados:
+    """Toma los candados de varios equipos, siempre en el mismo orden, para que no se trabe."""
 
+    def __init__(self, locks, equipos):
+        self._locks = [locks[e] for e in sorted(equipos)]
 
-def _eng(raw, scale):
-    """Registro crudo a unidades de ingeniería, sin ruido de coma flotante (851 * 0.1 = 85.10000000000001)."""
-    return round(raw * scale, 9)
+    def __enter__(self):
+        for lk in self._locks:
+            lk.acquire()
 
-
-def modbus_client(host, port, timeout):
-    return ModbusTcpClient(host, port=port, timeout=timeout)
+    def __exit__(self, *exc):
+        for lk in reversed(self._locks):
+            lk.release()
 
 
 class Guardian:
@@ -116,7 +125,7 @@ class Guardian:
                 log.close()
             raise
         cfg, model, sup_rules = rt.tags_cfg, rt.model, rt.supervise
-        self.tags = cfg["tags"]
+        self.equipos, self.tags = equipos_y_tags(cfg)
         self.model = model
         self.sup_rules = sup_rules
         self.engine = InterlockEngine(self.tags, rt.rules, model=model, predictive=predictive)
@@ -129,38 +138,41 @@ class Guardian:
         self.log.append({"ts": time.time(), "agent": "runggate", "verdict": "ARRANQUE", "rules": [],
                          "reasons": ["RungGate arranca con la configuración sellada."],
                          "config": rt.config_hash, "archivos": rt.hashes, "runggate": enabled}, sync=True)
-        # Posición segura de cada tag: la que el bloqueo de mantenimiento permite (des-energizar).
-        self.safe_positions = dict(rt.lockout.get("allow") or {})
-        plc = cfg["plc"]
-        self.max_state_age_s = plc.get("max_state_age_ms", DEFAULT_MAX_STATE_AGE_MS) / 1000.0
-        timeout = plc.get("timeout_s", DEFAULT_TIMEOUT_S)
-        self._counts = {}
-        for m in self.tags.values():
-            self._counts[m["table"]] = max(self._counts.get(m["table"], 0), m["address"] + 1)
-        self.supervise_stale_s = plc.get("supervise_stale_ms", DEFAULT_SUPERVISE_STALE_MS) / 1000.0
-        self.lockout_tag = rt.lockout.get("tag")
+        # Posición segura de cada tag: la que el bloqueo de mantenimiento de su equipo permite (des-energizar).
+        lks = bloqueos(rt.lockout, self.tags)
+        self.safe_positions = {t: v for lk in lks for t, v in lk["allow"].items()}
+        self.lockout_tags = {lk["tag"] for lk in lks}
+        self.max_state_age_s = {e: c.get("max_state_age_ms", DEFAULT_MAX_STATE_AGE_MS) / 1000.0 for e, c in self.equipos.items()}
+        self.supervise_stale_s = {e: c.get("supervise_stale_ms", DEFAULT_SUPERVISE_STALE_MS) / 1000.0
+                                  for e, c in self.equipos.items()}
+        self.latidos = {e: c["latido"]["tag"] for e, c in self.equipos.items() if c.get("latido")}
+        self.deps = dependencias(self.tags, rt.rules, rt.model_cfg, predictive=predictive)
         self.enabled = enabled
         self.clock = clock
         self._age_clock = time.monotonic  # antigüedad de una lectura: siempre tiempo real
         self.approver = approver or (lambda decision, motivo: False)  # sin humano: no se aprueba
-        self.lock = threading.Lock()
+        self.locks = {e: threading.Lock() for e in self.equipos}
         self._call = threading.local()  # por hilo: si la escritura en curso ya salió al PLC
         self.interventions = 0
         self._stop = threading.Event()
         self._watchdog = None
-        self._beat = None      # último ciclo completo de la vigilancia (reloj real)
-        self._blind = None     # None: todavía no hubo ciclo; True/False: ciega o viendo
+        self._beat = {}        # equipo -> último ciclo completo de la vigilancia (reloj real)
+        self._blind = {}       # equipo -> True/False (ciega o viendo); sin entrada: todavía no hubo ciclo
+        self.heartbeat_failures = 0
         self._restore_rate_history(self.log.entries_at_open())
-        self.client = client_factory(plc["host"], plc["port"], timeout)
-        if not self.client.connect():
-            # Se arranca igual: sin lectura no se escribe nada, y el cliente reintenta en cada pedido.
-            self._log_safe({"ts": time.time(), "agent": "runggate", "verdict": "PLC_SIN_CONEXION",
-                            "rules": ["PLC"], "reasons": ["El PLC no respondió al arrancar: toda escritura queda bloqueada hasta que conteste."],
-                            "runggate": enabled})
+        self.conn = self._conectores(client_factory)
+        for e, c in sorted(self.conn.items()):
+            if not c.conectar():
+                # Se arranca igual: sin lectura no se escribe nada, y el cliente reintenta en cada pedido.
+                self._log_safe(self._equipo_entry({"ts": time.time(), "agent": "runggate", "verdict": "PLC_SIN_CONEXION",
+                                "rules": ["PLC"], "reasons": ["El PLC no respondió al arrancar: toda escritura queda bloqueada hasta que conteste."],
+                                "runggate": enabled}, e))
         self.supervising = bool(enabled and supervise and model is not None and sup_rules)
         if self.supervising:
-            self._sup_client = client_factory(plc["host"], plc["port"], timeout)
-            self._sup_client.connect()
+            self.sup_deps = dependencias_vigilancia(self.tags, sup_rules, rt.model_cfg)
+            self._sup_conn = self._conectores(client_factory)
+            for c in self._sup_conn.values():
+                c.conectar()
             self._supervise_once()  # el primer latido antes de aceptar escrituras
             self._watchdog = threading.Thread(target=self._supervise, args=(supervise_period,), daemon=True)
             self._watchdog.start()
@@ -183,7 +195,7 @@ class Guardian:
                 continue
             tag = e.get("tag")
             meta = self.tags.get(tag) if isinstance(tag, str) else None
-            keep = self.engine.rate_window(tag) if meta and meta["table"] != "coil" else None
+            keep = self.engine.rate_window(tag) if meta and meta["tipo"] != "bool" else None
             state = e.get("state") or {}
             if keep is None or tag not in state:
                 continue
@@ -206,59 +218,121 @@ class Guardian:
             self._supervise_once()
 
     def _supervise_once(self):
-        """Un ciclo: leer, predecir y, si hace falta, parar. Si se completa, renueva el latido.
+        """Un ciclo: leer, predecir y, si hace falta, parar. Renueva el latido de cada equipo que vio.
 
-        Nada de lo que pase acá mata el hilo: un error deja la vigilancia ciega (y lo registra
-        una vez), y mientras está ciega las escrituras solo pueden ir a la posición segura.
+        Las reglas se agrupan por los equipos que necesitan; cada grupo toma sus candados, lee
+        y actúa. Nada de lo que pase acá mata el hilo: un error deja ciego al equipo que falló
+        (y lo registra una vez), y mientras está ciego, las escrituras que dependen de él solo
+        pueden ir a la posición segura. Al final, cada equipo que se vio entero recibe su
+        latido: si RungGate se cae o la vigilancia queda ciega, el contador se congela y el
+        PLC actúa por su cuenta.
         """
-        try:
-            with self.lock:
-                state = self.read_state(self._sup_client)
-                for r in self.sup_rules:
-                    eta = self.model.time_to_hazard(state, r["hazard"], r["horizon_s"])
-                    if eta is None:
-                        continue
-                    acts = {t: v for t, v in r["safe_action"].items() if state.get(t) != bool(v)}
-                    if not acts:
-                        continue
-                    # Las paradas no esperan al registro: se escriben primero y se anotan después.
-                    results = {t: self._raw_write(t, v, self._sup_client)[0] for t, v in acts.items()}
-                    self.interventions += 1
-                    self._log_safe({
-                        "ts": time.time(), "agent": "runggate/supervision", "tag": list(acts), "value": list(acts.values()),
-                        "verdict": "INTERVENCION", "rules": [r["id"]], "reasons": [f"{r['reason']} (peligro previsto en ~{eta:.0f} s)"],
-                        "write_result": results, "state": state, "runggate": True,
-                    })
-        except Exception as e:
-            if self._blind is not True:
-                self._blind = True
-                self._log_safe({"ts": time.time(), "agent": "runggate/supervision", "verdict": "VIGILANCIA_CIEGA",
-                                "rules": ["VIGILANCIA"], "reasons": [f"{type(e).__name__}: {e}"[:MAX_MOTIVO_LEN]],
-                                "runggate": True})
+        vistos, fallas, estados = set(), {}, {}
+        grupos = {}
+        for r in self.sup_rules:
+            grupos.setdefault(self.sup_deps[r["id"]], []).append(r)
+        # Los equipos sin reglas de vigilancia también se leen: su latido dice que RungGate los ve.
+        for e in sorted(set(self.equipos) - {e for g in grupos for e in g}):
+            grupos.setdefault(frozenset({e}), [])
+        for eqs, reglas in sorted(grupos.items(), key=lambda kv: sorted(kv[0])):
+            caidos = sorted(eqs & set(fallas))
+            if caidos:
+                # Sus reglas necesitan un equipo que no se pudo leer: los demás tampoco quedan vigilados.
+                for eq in sorted(eqs - set(fallas)):
+                    fallas[eq] = PLCError(f"la vigilancia de {eq} necesita {', '.join(caidos)}, que no se pudo leer", eq)
+                continue
+            try:
+                with _Candados(self.locks, eqs):
+                    state = self.read_state(eqs, sup=True)
+                    for r in reglas:
+                        self._supervise_rule(r, state)
+            except Exception as e:
+                culpables = [e.equipo] if isinstance(e, PLCError) and e.equipo in eqs else sorted(eqs)
+                for eq in culpables:
+                    fallas.setdefault(eq, e)
+                continue
+            vistos |= eqs
+            estados.update(state)
+        now = self._age_clock()
+        for eq in sorted(self.equipos):
+            if eq in fallas:
+                if self._blind.get(eq) is not True:
+                    self._blind[eq] = True
+                    e = fallas[eq]
+                    self._log_safe(self._equipo_entry({"ts": time.time(), "agent": "runggate/supervision", "verdict": "VIGILANCIA_CIEGA",
+                                    "rules": ["VIGILANCIA"], "reasons": [f"{type(e).__name__}: {e}"[:MAX_MOTIVO_LEN]],
+                                    "runggate": True}, eq))
+                continue
+            if eq not in vistos:
+                continue
+            self._beat[eq] = now
+            if self._blind.get(eq):
+                self._log_safe(self._equipo_entry({"ts": time.time(), "agent": "runggate/supervision", "verdict": "VIGILANCIA_RECUPERADA",
+                                "rules": ["VIGILANCIA"], "reasons": ["La vigilancia vuelve a ver la planta."], "runggate": True}, eq))
+            self._blind[eq] = False
+            self._heartbeat(eq, estados)
+
+    def _supervise_rule(self, r, state):
+        eta = self.model.time_to_hazard(state, r["hazard"], r["horizon_s"])
+        if eta is None:
             return
-        self._beat = self._age_clock()
-        if self._blind:
-            self._log_safe({"ts": time.time(), "agent": "runggate/supervision", "verdict": "VIGILANCIA_RECUPERADA",
-                            "rules": ["VIGILANCIA"], "reasons": ["La vigilancia vuelve a ver la planta."], "runggate": True})
-        self._blind = False
+        acts = {t: v for t, v in r["safe_action"].items() if state.get(t) != bool(v)}
+        if not acts:
+            return
+        # Las paradas no esperan al registro: se escriben primero y se anotan después.
+        results = {t: self._raw_write(t, v, sup=True)[0] for t, v in acts.items()}
+        self.interventions += 1
+        self._log_safe({
+            "ts": time.time(), "agent": "runggate/supervision", "tag": list(acts), "value": list(acts.values()),
+            "verdict": "INTERVENCION", "rules": [r["id"]], "reasons": [f"{r['reason']} (peligro previsto en ~{eta:.0f} s)"],
+            "write_result": results, "state": state, "runggate": True,
+        })
+
+    def _heartbeat(self, eq, estados):
+        """Suma 1 al contador de latido del equipo. Si no se puede escribir, el PLC va a actuar: se cuenta y se sigue."""
+        tag = self.latidos.get(eq)
+        if tag is None:
+            return
+        try:
+            valor = (int(estados.get(tag, 0)) + 1) % LATIDO_MAX
+            with _Candados(self.locks, {eq}):
+                result, _ = self._sup_conn[eq].escribir(tag, valor)
+        except Exception:
+            result = "error"
+        if result != "ok":
+            self.heartbeat_failures += 1
+
+    def _equipo_entry(self, entry, eq):
+        """En configuraciones con varios equipos, el registro dice de qué equipo se trata."""
+        if len(self.equipos) > 1:
+            entry["equipo"] = eq
+        return entry
 
     def supervision_status(self):
         if not self.supervising:
             return "apagada"
-        return "ok" if self._supervision_ok() else "ciega"
+        return "ok" if all(self._supervision_ok(e) for e in self.equipos) else "ciega"
 
-    def _supervision_ok(self):
-        return self._beat is not None and self._age_clock() - self._beat <= self.supervise_stale_s
+    def _supervision_ok(self, eq):
+        beat = self._beat.get(eq)
+        return beat is not None and self._age_clock() - beat <= self.supervise_stale_s[eq]
+
+    def _deps_of(self, tag):
+        """Equipos que hay que leer para decidir sobre `tag`. Un tag desconocido se decide con la planta entera."""
+        return self.deps.get(tag) or set(self.equipos)
 
     def _blind_block(self, tag, value):
         """Con la vigilancia ciega solo se permite ir a la posición segura. Devuelve la decisión o None."""
-        if not self.supervising or self._supervision_ok():
+        if not self.supervising:
+            return None
+        ciegos = sorted(e for e in self._deps_of(tag) if not self._supervision_ok(e))
+        if not ciegos:
             return None
         try:
             new = self.normalize(tag, value) if tag in self.tags else value
         except ValueError:
             new = value
-        if tag == self.lockout_tag and new is True:
+        if tag in self.lockout_tags and new is True:
             return None
         safe = self.safe_positions.get(tag)
         try:
@@ -266,9 +340,10 @@ class Guardian:
                 return None
         except (ValueError, OverflowError):
             pass
-        ms = int(self.supervise_stale_s * 1000)
+        ms = int(max(self.supervise_stale_s[e] for e in ciegos) * 1000)
+        cuales = f" (equipos: {', '.join(ciegos)})" if len(self.equipos) > 1 else ""
         return Decision(DENY, tag, value, ["VIGILANCIA"],
-                        [f"La vigilancia de RungGate no ve la planta hace más de {ms} ms: mientras tanto solo "
+                        [f"La vigilancia de RungGate no ve la planta hace más de {ms} ms{cuales}: mientras tanto solo "
                          "se permite parar equipos o poner el bloqueo de mantenimiento."])
 
     def _log_safe(self, entry):
@@ -281,74 +356,47 @@ class Guardian:
         self._stop.set()
         if self._watchdog:
             self._watchdog.join(timeout=1)
-            self._sup_client.close()
-        self.client.close()
+        if self.supervising:
+            for c in self._sup_conn.values():
+                c.cerrar()
+        for c in self.conn.values():
+            c.cerrar()
         self.log.close()
 
     # ---- I/O ----
-    def read_state(self, client=None):
-        """Lee todos los tags. Si el PLC no responde o responde con error, lanza PLCError."""
-        client = client or self.client
-        coils, hr = [], []
-        try:
-            if "coil" in self._counts:
-                rc = client.read_coils(0, count=self._counts["coil"])
-                if rc.isError():
-                    raise PLCError(f"lectura de coils rechazada: {rc}")
-                coils = rc.bits
-            if "hr" in self._counts:
-                rr = client.read_holding_registers(0, count=self._counts["hr"])
-                if rr.isError():
-                    raise PLCError(f"lectura de registros rechazada: {rr}")
-                hr = rr.registers
-        except ModbusException as e:
-            raise PLCError(f"sin respuesta del PLC: {e}") from e
+    def _conectores(self, client_factory):
+        return {e: crear(e, c, {n: m for n, m in self.tags.items() if m["equipo"] == e}, client_factory)
+                for e, c in self.equipos.items()}
+
+    def read_state(self, equipos=None, sup=False):
+        """Lee todos los tags de los equipos pedidos (por defecto, todos). Si uno no responde, lanza PLCError."""
+        conns = self._sup_conn if sup else self.conn
         state = {}
-        for name, m in self.tags.items():
-            if m["table"] == "coil":
-                state[name] = bool(coils[m["address"]])
-            else:
-                state[name] = _eng(hr[m["address"]], m.get("scale", 1))
+        for e in sorted(equipos if equipos is not None else self.equipos):
+            state.update(conns[e].leer())
         return state
 
-    def _to_raw(self, tag, value):
-        m = self.tags[tag]
-        if m["table"] == "coil":
-            return bool(value)
-        return int(round(float(value) / m.get("scale", 1)))
+    def read_available(self):
+        """Lo que se pueda leer de cada equipo; los que no responden se listan aparte."""
+        state, missing = {}, []
+        for e in sorted(self.equipos):
+            try:
+                state.update(self.read_state({e}))
+            except PLCError:
+                missing.append(e)
+        return state, missing
 
-    def _raw_write(self, tag, value, client=None):
+    def _to_raw(self, tag, value):
+        return self.conn[self.tags[tag]["equipo"]].crudo(tag, value)
+
+    def _raw_write(self, tag, value, sup=False):
         """Escribe al PLC. Devuelve (resultado, detalle); resultado es "ok", "fallida" o "incierta"."""
-        client = client or self.client
-        m = self.tags[tag]
-        raw = self._to_raw(tag, value)
-        try:
-            if m["table"] == "coil":
-                rsp = client.write_coil(m["address"], raw)
-            else:
-                rsp = client.write_register(m["address"], raw)
-        except ModbusException as e:
-            return "incierta", f"sin respuesta del PLC ({e})"
-        if rsp.isError():
-            return "fallida", f"el PLC rechazó la escritura ({rsp})"
-        return "ok", ""
+        conns = self._sup_conn if sup else self.conn
+        return conns[self.tags[tag]["equipo"]].escribir(tag, value)
 
     def normalize(self, tag, value):
         """Devuelve el valor que va a quedar en el PLC. Lanza ValueError si no es representable."""
-        m = self.tags[tag]
-        if m["table"] == "coil":
-            if isinstance(value, bool):
-                return value
-            if isinstance(value, (int, float)) and value in (0, 1):
-                return bool(value)
-            raise ValueError("un coil acepta solo 0 o 1")
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            raise ValueError("tiene que ser un número finito")
-        scale = m.get("scale", 1)
-        raw = int(round(float(value) / scale))
-        if not 0 <= raw <= 65535:
-            raise ValueError("no entra en un registro de 16 bits")
-        return _eng(raw, scale)
+        return self.conn[self.tags[tag]["equipo"]].normalizar(tag, value)
 
     # ---- API para el agente ----
     def write(self, tag, value, agent="agente", motivo=""):
@@ -370,11 +418,12 @@ class Guardian:
             return self._internal_error(tag, value, entry, t0, e)
 
     def _write_guarded(self, tag, value, motivo, entry, t0):
-        with self.lock:
+        eqs = self._deps_of(tag)
+        with _Candados(self.locks, eqs):
             blind = self._blind_block(tag, value)
             if blind is not None:
                 return self._finish(blind, entry, t0)
-            state, read_at = self._read_or_none()
+            state, read_at = self._read_or_none(eqs)
             if state is None:
                 return self._finish(Decision(DENY, tag, value, ["PLC"],
                                              ["No se pudo leer el PLC: sin estado no se escribe."]), entry, t0)
@@ -387,7 +436,7 @@ class Guardian:
         # Aprobación humana fuera del candado: la vigilancia sigue andando mientras el operador decide.
         if not self.approver(d, motivo):
             return self._finish(d, entry, t0, state=state)
-        with self.lock:
+        with _Candados(self.locks, eqs):
             return self._commit(d, new, state, read_at, set(d.rules), entry, t0)
 
     def _internal_error(self, tag, value, entry, t0, exc):
@@ -400,11 +449,17 @@ class Guardian:
             d = Decision(DENY, tag, value, ["INTERNO"], ["Error interno de RungGate: no se escribió nada."])
         return self._finish(d, dict(entry, error=detail), t0)
 
-    def _read_or_none(self):
+    def _read_or_none(self, equipos=None):
+        """Lee los equipos pedidos. La foto vale desde que terminó la primera lectura: la más vieja."""
+        state, read_at = {}, None
         try:
-            return self.read_state(), self._age_clock()
+            for e in sorted(equipos if equipos is not None else self.equipos):
+                state.update(self.read_state({e}))
+                if read_at is None:
+                    read_at = self._age_clock()
         except PLCError:
             return None, None
+        return state, read_at
 
     def _decide(self, tag, value, state):
         meta = self.tags.get(tag)
@@ -421,8 +476,9 @@ class Guardian:
         blind = self._blind_block(tag, new)  # la vigilancia pudo quedar ciega durante una aprobación
         if blind is not None:
             return self._finish(blind, entry, t0, state=state)
-        if approved or self._age_clock() - read_at > self.max_state_age_s:
-            state, _ = self._read_or_none()
+        eqs = self._deps_of(tag)
+        if approved or self._age_clock() - read_at > min(self.max_state_age_s[e] for e in eqs):
+            state, _ = self._read_or_none(eqs)
             if state is None:
                 return self._finish(Decision(DENY, tag, new, ["PLC"],
                                              ["No se pudo volver a leer el PLC antes de escribir."]), entry, t0)
@@ -459,7 +515,7 @@ class Guardian:
                                          [f"No confirmada: {detail}. Leé la planta antes de reintentar."]),
                                 entry, t0, state=state)
 
-        post, _ = self._read_or_none()
+        post, _ = self._read_or_none(eqs)
         if post is None:
             self.engine.record(tag, old, new, now)
             return self._finish(Decision(WRITE_UNCERTAIN, tag, new, ["PLC"],
@@ -482,8 +538,8 @@ class Guardian:
         evolución la cubren las reglas predictivas y la vigilancia. Re-evaluarlos revertiría
         arranques legítimos por una décima de diferencia en un umbral.
         """
-        changed = sorted(t for t, m in self.tags.items()
-                         if t != tag and m.get("writable", True) is not False and post[t] != state[t])
+        changed = sorted(t for t in post
+                         if t != tag and self.tags[t].get("writable", True) is not False and post[t] != state.get(t))
         if not changed:
             return None
         mixed = dict(state, **{t: post[t] for t in changed})
@@ -502,7 +558,7 @@ class Guardian:
 
     def _write_unguarded(self, tag, value, entry, t0):
         """Modo sin RungGate (solo laboratorio): escribe directo, pero registra lo que de verdad pasó."""
-        with self.lock:
+        with _Candados(self.locks, self.equipos):
             state, _ = self._read_or_none()
             d = Decision(ALLOW, tag, value, ["SIN_RUNGGATE"], ["RungGate desactivado"])
             if tag in self.tags:

@@ -127,7 +127,7 @@ class InterlockEngine:
         if meta.get("writable", True) is False:
             return Decision(DENY, tag, value, ["DEFAULT"], ["Tag de solo lectura."])
 
-        is_coil = meta["table"] == "coil"
+        is_coil = meta.get("tipo", "bool" if meta.get("table") == "coil" else "num") == "bool"
         new = bool(value) if is_coil else float(value)
         old = state[tag]
         names = dict(state, new=new, old=old)
