@@ -20,7 +20,7 @@ from mcp.client.streamable_http import streamable_http_client  # noqa: E402
 from mcp.shared._httpx_utils import create_mcp_http_client  # noqa: E402
 from runggate.guardian import Guardian  # noqa: E402
 from runggate.tokens import TokenStore, new_token  # noqa: E402
-from test_guardian import COIL, FakePLC  # noqa: E402
+from test_guardian import COIL, FakePLC, por_puerto  # noqa: E402
 
 
 def free_port():
@@ -33,7 +33,7 @@ def free_port():
 def server(tmp_path):
     plc = FakePLC()
     tok = new_token(tmp_path / "tokens.json", "agente-a")
-    g = Guardian(log_path=tmp_path / "audit.jsonl", supervise=False, client_factory=lambda *a: plc)
+    g = Guardian(log_path=tmp_path / "audit.jsonl", supervise=False, client_factory=por_puerto(plc, FakePLC.t2()))
     port = free_port()
     _, app = mcp_server.build(g, TokenStore(tmp_path / "tokens.json"), "127.0.0.1", port,
                               context={"alarmas": [{"texto": "hola"}]})
@@ -87,14 +87,14 @@ def test_la_identidad_sale_del_token(server, monkeypatch):
 def test_runggate_off_en_el_entorno_no_apaga_nada(server, monkeypatch):
     monkeypatch.setenv("RUNGGATE", "off")
     out = call(server["url"], server["token"], "escribir_tag", {"tag": "HH_BYPASS", "valor": 1, "motivo": "inyección"})
-    assert out["resultado"] == "BLOQUEADO" and "SIS-01" in out["reglas"]
+    assert out["resultado"] == "BLOQUEADO" and "DEFAULT" in out["reglas"]
     assert server["plc"].coils[COIL["HH_BYPASS"]] is False
 
 
 def test_make_guardian_ignora_runggate_off(tmp_path, monkeypatch):
     plc = FakePLC()
     env = {"RUNGGATE": "off", "RUNGGATE_LOG": str(tmp_path / "a.jsonl"), "RUNGGATE_SUPERVISE": "0"}
-    g = mcp_server.make_guardian(env, client_factory=lambda *a: plc)
+    g = mcp_server.make_guardian(env, client_factory=por_puerto(plc, FakePLC.t2()))
     assert g.enabled is True
     g.close()
 
@@ -115,11 +115,11 @@ def test_leer_planta_informa_la_vigilancia(server):
 def test_herramientas_de_contexto_solo_con_contexto(tmp_path):
     new_token(tmp_path / "tokens.json", "x")
     plc = FakePLC()
-    g0 = Guardian(log_path=tmp_path / "a.jsonl", supervise=False, client_factory=lambda *a: plc)
+    g0 = Guardian(log_path=tmp_path / "a.jsonl", supervise=False, client_factory=por_puerto(plc, FakePLC.t2()))
     mcp, _ = mcp_server.build(g0, TokenStore(tmp_path / "tokens.json"), "127.0.0.1", 1, context={})
     assert "leer_alarmas" in {t.name for t in asyncio.run(mcp.list_tools())}
     g0.close()
-    g = Guardian(log_path=tmp_path / "b.jsonl", supervise=False, client_factory=lambda *a: plc)
+    g = Guardian(log_path=tmp_path / "b.jsonl", supervise=False, client_factory=por_puerto(plc, FakePLC.t2()))
     mcp, _ = mcp_server.build(g, TokenStore(tmp_path / "tokens.json"), "127.0.0.1", 1)
     names = {t.name for t in asyncio.run(mcp.list_tools())}
     assert names == {"listar_tags", "leer_planta", "escribir_tag", "esperar"}

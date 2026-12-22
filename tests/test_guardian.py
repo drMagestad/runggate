@@ -110,6 +110,19 @@ class FakePLC:
     def after_read(self, n, **tags):
         self.on_state_read.append((n, lambda plc: plc.set(**tags)))
 
+    @classmethod
+    def t2(cls):
+        """El PLC del tanque T2: P3, V3, su bloqueo y el nivel de T2 a 20 %."""
+        plc = cls()
+        plc.hr = [0] * 16
+        plc.hr[0] = 200
+        return plc
+
+
+def por_puerto(plc, plc_t2):
+    """client_factory que da el PLC de T1 (puerto 5020) o el de T2 (5021) según config/tags.yaml."""
+    return lambda host, port, timeout: plc_t2 if port == 5021 else plc
+
 
 class Clock:
     def __init__(self):
@@ -125,12 +138,17 @@ def plc():
 
 
 @pytest.fixture
-def make(plc, tmp_path):
+def plc_t2():
+    return FakePLC.t2()
+
+
+@pytest.fixture
+def make(plc, plc_t2, tmp_path):
     made = []
 
     def _make(**kw):
         kw.setdefault("supervise", False)
-        g = Guardian(log_path=tmp_path / "audit.jsonl", client_factory=lambda host, port, timeout: plc, **kw)
+        g = Guardian(log_path=tmp_path / "audit.jsonl", client_factory=por_puerto(plc, plc_t2), **kw)
         made.append(g)
         return g
 
@@ -495,14 +513,15 @@ def test_plc_caido_al_arrancar_arranca_bloqueado(plc, make):
     assert g.supervision_status() == "ciega"
     d, _ = g.write("P1_RUN", 1)
     assert d.verdict == DENY and d.rules == ["VIGILANCIA"]
-    assert verdicts(g).count("VIGILANCIA_CIEGA") == 1
+    # T1 no responde y la vigilancia de T2 necesita T1 (lo que entra a T2 sale de T1): los dos ciegos, una vez cada uno.
+    assert sorted(e.get("equipo") for e in log_entries(g) if e["verdict"] == "VIGILANCIA_CIEGA") == ["T1", "T2"]
 
 
 def test_con_la_vigilancia_ciega_solo_se_para(plc, make):
     plc.set(P1_RUN=1, P2_RUN=1, V2_OPEN=1)
     g = make(supervise=True, supervise_period=0.01)
     assert g.supervision_status() == "ok"
-    g._beat -= 5  # latido vencido sin esperar
+    g._beat = {e: b - 5 for e, b in g._beat.items()}  # latido vencido sin esperar
     g._stop.set()
     g._watchdog.join(1)
     assert g.write("P1_SPEED", 60)[0].rules == ["VIGILANCIA"]
@@ -520,7 +539,8 @@ def test_error_del_modelo_no_mata_el_hilo_y_se_registra_una_vez(plc, make, monke
     assert wait_for(lambda: g.supervision_status() == "ciega")
     time.sleep(0.1)
     assert g._watchdog.is_alive()
-    assert verdicts(g).count("VIGILANCIA_CIEGA") == 1
+    ciegos = [e.get("equipo") for e in log_entries(g) if e["verdict"] == "VIGILANCIA_CIEGA"]
+    assert sorted(ciegos) == sorted(g.equipos)  # una vez por equipo
     assert g.write("P1_RUN", 1)[0].rules == ["VIGILANCIA"]
     monkeypatch.undo()
     assert wait_for(lambda: g.supervision_status() == "ok")
@@ -542,7 +562,7 @@ def test_vigilancia_que_queda_ciega_durante_la_aprobacion(plc, make):
     plc.set(LEVEL_SP=60)
 
     def approver(d, motivo):
-        g._beat -= 5
+        g._beat = {e: b - 5 for e, b in g._beat.items()}
         g._stop.set()
         g._watchdog.join(1)
         return True

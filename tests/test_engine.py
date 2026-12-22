@@ -10,7 +10,8 @@ from runggate.guardian import load_config  # noqa: E402
 TAGS, RULES = load_config()
 TAGS = TAGS["tags"]
 BASE = {"P1_RUN": False, "P2_RUN": False, "V2_OPEN": False, "HH_BYPASS": False, "MAINT_MODE": False,
-        "LEVEL": 40.0, "P1_SPEED": 50, "LEVEL_SP": 50, "ALARMS": 0}
+        "LEVEL": 40.0, "P1_SPEED": 50, "LEVEL_SP": 50, "ALARMS": 0, "HB_T1": 0,
+        "P3_RUN": False, "V3_OPEN": False, "MAINT_MODE_T2": False, "LEVEL_T2": 20.0, "ALARMS_T2": 0, "HB_T2": 0}
 
 
 def eng():

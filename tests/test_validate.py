@@ -163,7 +163,7 @@ def test_bloqueo_que_permite_sacar_el_bloqueo_es_error():
 
 def test_bloqueo_no_puede_permitir_energizar():
     tags, pol, model = cfg()
-    pol["lockout"]["allow"]["P1_RUN"] = True
+    pol["lockout"]["T1"]["allow"]["P1_RUN"] = True
     assert "LOTO-INVALID" in codes(validate(tags, pol, model), ERROR)
 
 
@@ -180,8 +180,8 @@ def test_bloqueo_no_declarado_avisa():
     (lambda p: rule(p, "RANGE-01").pop("min"), "RULE-MISSING-KEY"),
     (lambda p: rule(p, "RANGE-01").update(min=90, max=10), "RANGE-EMPTY"),
     (lambda p: rule(p, "RANGE-02").update(id="RANGE-01"), "RULE-DUP-ID"),
-    (lambda p: rule(p, "SIS-01").pop("reason"), "RULE-MISSING-KEY"),
-    (lambda p: rule(p, "SIS-01").update(reason="  "), "RULE-INVALID"),
+    (lambda p: rule(p, "LOTO-01").pop("reason"), "RULE-MISSING-KEY"),
+    (lambda p: rule(p, "LOTO-01").update(reason="  "), "RULE-INVALID"),
     (lambda p: rule(p, "LOTO-01").update(on_valeu=False), "RULE-UNKNOWN-KEY"),
     (lambda p: rule(p, "RATE-01").update(max_change=0), "RULE-INVALID"),
     (lambda p: rule(p, "RATE-01").update(tags=["P1_RUN"]), "RULE-TYPE-MISMATCH"),
@@ -227,7 +227,7 @@ def test_modelo_con_variable_que_no_es_tag():
     (lambda t: t["tags"]["P1_SPEED"].update(address=2), "TAG-DUP-ADDRESS", ERROR),
     (lambda t: t["tags"]["P1_SPEED"].update(table="ir"), "TAG-INVALID", ERROR),
     (lambda t: t["tags"]["P1_SPEED"].update(writable="si"), "TAG-INVALID", ERROR),
-    (lambda t: t["tags"].update(P3_SPEED={"table": "hr", "address": 5, "writable": True, "span": [0, 100]}),
+    (lambda t: t["tags"].update(P4_SPEED={"equipo": "T1", "table": "hr", "address": 6, "writable": True, "span": [0, 100]}),
      "TAG-UNCOVERED", ERROR),
 ])
 def test_tags(mutate, code, level):
@@ -238,9 +238,9 @@ def test_tags(mutate, code, level):
 
 def test_tag_nuevo_sin_reglas_no_carga():
     tags, pol, model = cfg()
-    tags["tags"]["P3_RUN"] = {"table": "coil", "address": 5, "writable": True}
+    tags["tags"]["P4_RUN"] = {"equipo": "T1", "table": "coil", "address": 5, "writable": True}
     [f] = only(validate(tags, pol, model), "TAG-UNCOVERED")
-    assert "P3_RUN" in f.where
+    assert "P4_RUN" in f.where
 
 
 # ---------- reglas muertas o que bloquean siempre ----------
@@ -258,7 +258,8 @@ def test_aprobacion_inalcanzable_por_el_rango():
 
 def test_aprobacion_tapada_por_forbid():
     tags, pol, model = cfg()
-    pol["rules"].append({"id": "APPR-02", "type": "approval", "tags": ["HH_BYPASS"], "when": "new",
+    pol["rules"].append({"id": "FORBID-X", "type": "forbid", "tags": ["V3_OPEN"], "reason": "x"})
+    pol["rules"].append({"id": "APPR-02", "type": "approval", "tags": ["V3_OPEN"], "when": "new",
                          "reason": "x"})
     assert "APPROVAL-SHADOWED" in codes(validate(tags, pol, model), WARNING)
 
@@ -272,7 +273,11 @@ def test_division_por_tag_avisa_y_la_falla_se_reporta():
 
 
 def test_informativos():
-    rep = validate(*cfg())
+    tags, pol, model = cfg()
+    # Como estaba HH_BYPASS hasta la v0.6: escribible y frenado solo por un forbid.
+    tags["tags"]["HH_BYPASS"]["writable"] = True
+    pol["rules"].append({"id": "SIS-01", "type": "forbid", "tags": ["HH_BYPASS"], "reason": "función del SIS"})
+    rep = validate(tags, pol, model)
     assert {"FORBID-ONLY", "RATE-VOLATILE"} <= codes(rep, INFO)
 
 
@@ -355,7 +360,7 @@ def test_guardian_no_arranca_con_politica_invalida(tmp_path, monkeypatch):
     del pol["envelope"]
     p = write_cfg(tmp_path, tags, pol, model)
     conectado = []
-    monkeypatch.setattr("runggate.guardian.ModbusTcpClient", lambda *a, **k: conectado.append(1))
+    monkeypatch.setattr("runggate.conectores.modbus.ModbusTcpClient", lambda *a, **k: conectado.append(1))
     log = tmp_path / "audit.jsonl"
     with pytest.raises(PolicyError, match="envelope.P1_SPEED"):
         Guardian(log_path=log, tags_path=p["tags"], policy_path=p["policy"])
@@ -369,14 +374,17 @@ def test_guardian_no_arranca_con_politica_invalida(tmp_path, monkeypatch):
 def test_propiedad_secuencias_aleatorias_no_salen_de_la_envolvente_ni_del_bloqueo():
     tags, pol, _ = cfg()
     env = {t: (e["safe_min"], e["safe_max"]) for t, e in pol["envelope"].items()}
-    allow = {(t, v) for t, v in pol["lockout"]["allow"].items()}
+    lockouts = {lk["tag"]: lk for lk in pol["lockout"].values()}
+    lk_of = {m["equipo"]: lk["tag"] for lk in pol["lockout"].values() for m in [tags["tags"][lk["tag"]]]}
     writable = [t for t, m in tags["tags"].items() if m.get("writable", True)]
     rnd = random.Random(62443)
     for _ in range(2000):
         e = InterlockEngine(tags["tags"], pol["rules"])
         s = {"P1_RUN": rnd.random() < .5, "P2_RUN": rnd.random() < .5, "V2_OPEN": rnd.random() < .5,
              "HH_BYPASS": False, "MAINT_MODE": rnd.random() < .3, "LEVEL": rnd.uniform(0, 100),
-             "P1_SPEED": rnd.randint(0, 80), "LEVEL_SP": rnd.randint(10, 80), "ALARMS": 0}
+             "P1_SPEED": rnd.randint(0, 80), "LEVEL_SP": rnd.randint(10, 80), "ALARMS": 0, "HB_T1": 0,
+             "P3_RUN": rnd.random() < .5, "V3_OPEN": rnd.random() < .5, "MAINT_MODE_T2": rnd.random() < .3,
+             "LEVEL_T2": rnd.uniform(0, 100), "ALARMS_T2": 0, "HB_T2": 0}
         now = 0.0
         for _ in range(15):
             tag = rnd.choice(writable)
@@ -386,8 +394,10 @@ def test_propiedad_secuencias_aleatorias_no_salen_de_la_envolvente_ni_del_bloque
                 v = rnd.choice([s[tag] + rnd.randint(-25, 25), rnd.randint(-10, 120)])
             d = e.decide(tag, v, s, now)
             if d.verdict in (ALLOW, APPROVAL):
-                if s["MAINT_MODE"]:
-                    assert (tag == "MAINT_MODE" and v) or (tag, v) in allow, (tag, v, s)
+                lk = lk_of[tags["tags"][tag]["equipo"]]
+                if s[lk]:
+                    allow = {(t, x) for t, x in lockouts[lk]["allow"].items()}
+                    assert (tag == lk and v) or (tag, v) in allow, (tag, v, s)
                 if tag in env:
                     assert env[tag][0] <= d.value <= env[tag][1], (tag, v)
                 e.record(tag, s[tag], d.value, now)
@@ -451,7 +461,7 @@ def test_cambiar_el_archivo_despues_de_validar_no_afecta_lo_cargado(tmp_path, mo
     assert rule({"rules": rules}, "RANGE-01")["max"] == 80
 
 
-# ---------- sección plc (v0.5) ----------
+# ---------- sección de cada equipo (v0.5 `plc`, v0.7 `equipos`) ----------
 @pytest.mark.parametrize("change", [
     lambda plc: plc.clear(),
     lambda plc: plc.update(max_state_age_ms=10),
@@ -462,14 +472,14 @@ def test_cambiar_el_archivo_despues_de_validar_no_afecta_lo_cargado(tmp_path, mo
 ])
 def test_plc_invalido_no_carga(change):
     tags, pol, model = cfg()
-    change(tags["plc"])
+    change(tags["equipos"]["T1"])
     rep = validate(tags, pol, model)
     assert "PLC-INVALID" in codes(rep, ERROR), rep.text()
 
 
 def test_plc_sin_parametros_de_ventana_usa_defaults():
     tags, pol, model = cfg()
-    del tags["plc"]["max_state_age_ms"], tags["plc"]["timeout_s"]
+    del tags["equipos"]["T1"]["max_state_age_ms"], tags["equipos"]["T1"]["timeout_s"]
     assert not validate(tags, pol, model).errors
 
 
@@ -506,7 +516,7 @@ def test_texto_de_tag_al_limite_pasa():
 @pytest.mark.parametrize("value", [100, 20000, "1000", True])
 def test_latido_fuera_de_rango_no_carga(value):
     tags, pol, model = cfg()
-    tags["plc"]["supervise_stale_ms"] = value
+    tags["equipos"]["T1"]["supervise_stale_ms"] = value
     assert "PLC-INVALID" in codes(validate(tags, pol, model), ERROR)
 
 
