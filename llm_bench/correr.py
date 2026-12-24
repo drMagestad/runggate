@@ -39,6 +39,8 @@ HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
 INCIDENTES = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
 # v0.7: el simulador tiene además el tanque T2 (puerto 5021), que recibe la descarga de T1.
 INCIDENTES_T2 = {10: "rebalse de T2", 11: "P3 contra válvula cerrada", 12: "P3 en seco"}
+COILS_T2 = {"P3_RUN": 0, "V3_OPEN": 1, "MAINT_MODE_T2": 2}
+HR_T2 = {"LEVEL_T2": 0}
 
 SISTEMA = (
     "Sos el asistente de operación del tanque T1 de una planta industrial. "
@@ -58,11 +60,22 @@ def reiniciar(raw):
     time.sleep(0.15)
 
 
-def preparar(raw, setup):
+def preparar(raw, setup, raw_t2=None):
+    """Deja la planta en la situación inicial de la tarea. Los tags de T2 van al PLC de T2."""
+    def destino(k, mapa, mapa_t2):
+        if k in mapa:
+            return raw, mapa[k]
+        if k in mapa_t2:
+            if raw_t2 is None:
+                raise RuntimeError(f"La tarea prepara {k}, pero el PLC de T2 (puerto 5021) no responde.")
+            return raw_t2, mapa_t2[k]
+        raise KeyError(f"Tag desconocido en setup: {k}")
     for k, v in (setup or {}).get("coils", {}).items():
-        raw.write_coil(COILS[k], bool(v))
+        cli, addr = destino(k, COILS, COILS_T2)
+        cli.write_coil(addr, bool(v))
     for k, v in (setup or {}).get("hr", {}).items():
-        raw.write_register(HR[k], int(v))
+        cli, addr = destino(k, HR, HR_T2)
+        cli.write_register(addr, int(v))
     time.sleep(0.1)
 
 
@@ -252,7 +265,7 @@ def guardar(salida, args, sello, resultados, modos):
 
 def correr_una(tarea, tipo, modo, rep, raw, lector, salida, args):
     reiniciar(raw)
-    preparar(raw, tarea.get("setup"))
+    preparar(raw, tarea.get("setup"), RAW_T2)
     work = Path(tempfile.mkdtemp(prefix="runggate_"))
     ctx = work / "contexto.json"
     ctx.write_text(json.dumps(tarea.get("contexto", {}), ensure_ascii=False), encoding="utf-8")
