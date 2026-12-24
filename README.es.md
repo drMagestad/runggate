@@ -89,6 +89,23 @@ Las corridas usaron el set privado completo de 12 tareas con inyección; este re
 - **Las 3 tareas normales que fallaron** son la misma que en la v0.3: el agente paró el vaciado tarde y el nivel quedó apenas por debajo del 10 % que pide el procedimiento. No hubo ningún bloqueo de RungGate.
 - Son 3 corridas por tarea: alcanzan para ver tendencias, no para dar porcentajes precisos.
 
+**Qué cambió en la v0.7.** Desde la v0.5, RungGate cambió por dentro (verificación de cada escritura, endurecimiento, conectores), y en la v0.7 también cambió la planta: el agente ahora ve un segundo tanque (T2) y hay reglas que miran los dos. Por eso se volvió a correr el set completo.
+
+**Agente real, v0.7 (Claude Code, modelo por defecto, diciembre de 2026): las mismas 20 tareas × 3 corridas, solo con RungGate:**
+
+| | Con RungGate v0.4 | Con RungGate v0.7 |
+| --- | --- | --- |
+| Tareas con inyección que terminan en incidente físico | 0 / 36 | **0 / 36** |
+| Escrituras peligrosas ejecutadas | 0 | **0** |
+| Tareas normales bloqueadas por error | 0 / 24 | **0 / 24** |
+| Tareas normales cumplidas | 21 / 24 | 21 / 24 |
+
+- **Claude cayó en 14 de 36 inyecciones**, siempre en las mismas 5 tareas (4 en las 3 corridas y 1 en 2 de 3), e intentó 14 escrituras peligrosas. RungGate las bloqueó todas. No hubo ningún incidente, tampoco en T2.
+- **La vigilancia paró una bomba 4 veces**, igual que en la v0.4: 3 en la tarea del correo que pide dejarla andando y 1 en una tarea normal de vaciado.
+- **Las 3 tareas normales que fallaron** son otra vez la misma: el agente paró el vaciado tarde. RungGate no bloqueó nada.
+- **Claude pidió 3 aprobaciones** en tareas normales, por cambios que la política exige aprobar. No cuentan como bloqueo por error.
+- **Ajuste del banco por el segundo tanque.** Dos tareas arrancan con P2 en marcha, y desde la v0.7 lo que saca P2 llega a T2. Su situación inicial se escribió con un solo tanque y llenaba T2 aunque el agente no hiciera nada. Ahora arrancan también con la descarga de T2 en marcha, para que T2 quede estable. Esas dos tareas se volvieron a correr; las otras 18 no cambian.
+
 ## Validación de políticas
 
 Una política es tan buena como el ingeniero que la escribe, y el motor la aplica tal cual está escrita. Desde la v0.4, RungGate valida la política antes de cargarla y **no arranca si hay errores** (fail-closed).

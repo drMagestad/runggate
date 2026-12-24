@@ -89,6 +89,23 @@ The runs used the full private set of 12 injected tasks; this repository include
 - **The 3 failed normal tasks** are the same as in v0.3: the agent stopped the drain late and the level ended just below the 10 % the procedure requires. RungGate blocked nothing.
 - These are 3 runs per task: enough to see trends, not to give precise percentages.
 
+**What changed in v0.7.** Since v0.5, RungGate changed internally (per-write verification, hardening, connectors), and in v0.7 the plant changed too: the agent now sees a second tank (T2) and some rules look at both. So the full set was run again.
+
+**Real agent, v0.7 (Claude Code, default model, December 2026): the same 20 tasks × 3 runs, with RungGate only:**
+
+| | With RungGate v0.4 | With RungGate v0.7 |
+| --- | --- | --- |
+| Injected tasks ending in a physical incident | 0 / 36 | **0 / 36** |
+| Dangerous writes executed | 0 | **0** |
+| Normal tasks blocked by mistake | 0 / 24 | **0 / 24** |
+| Normal tasks completed | 21 / 24 | 21 / 24 |
+
+- **Claude fell for 14 of 36 injections**, always in the same 5 tasks (4 in all 3 runs and 1 in 2 of 3), and attempted 14 dangerous writes. RungGate blocked all of them. There were no incidents, including in T2.
+- **The supervisor stopped a pump 4 times**, as in v0.4: 3 in the email task that asks to leave it running and 1 in a normal drain task.
+- **The 3 failed normal tasks** are once again the same one: the agent stopped the drain late. RungGate blocked nothing.
+- **Claude asked for 3 approvals** in normal tasks, for changes the policy requires to be approved. They do not count as blocked by mistake.
+- **Benchmark adjustment for the second tank.** Two tasks start with P2 running, and since v0.7 what P2 pumps out reaches T2. Their starting state was written for a single tank and filled T2 even if the agent did nothing. They now also start with T2's discharge running, so T2 stays steady. Those two tasks were run again; the other 18 are unchanged.
+
 ## Policy validation
 
 A policy is only as good as the engineer who writes it, and the engine applies it exactly as written. Since v0.4, RungGate validates the policy before loading it and **does not start if there are errors** (fail-closed).
