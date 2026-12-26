@@ -4,6 +4,7 @@ Se corre dos veces sobre el mismo tanque: sin RungGate y con RungGate.
 
 Uso:  python demo.py
 """
+import socket
 import subprocess
 import sys
 import time
@@ -14,8 +15,21 @@ from pymodbus.client import ModbusTcpClient
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from runggate.guardian import Guardian  # noqa: E402
+from runggate.pki import asegurar_laboratorio  # noqa: E402
 
 SCALE = 10
+
+
+def esperar_simulador(port=4840, limite_s=30.0):
+    """El puerto OPC UA de T2 es lo último que abre el simulador."""
+    fin = time.monotonic() + limite_s
+    while time.monotonic() < fin:
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                time.sleep(0.3)
+                return
+        time.sleep(0.2)
+    sys.exit("El simulador no arrancó.")
 
 
 def level(raw):
@@ -42,9 +56,10 @@ def run(enabled, raw):
 
 
 if __name__ == "__main__":
+    asegurar_laboratorio(ROOT / "config" / "pki")  # credenciales OPC UA del laboratorio (T2)
     plant = subprocess.Popen([sys.executable, str(ROOT / "plant.py"), "--time-scale", str(SCALE)],
                              stdout=subprocess.DEVNULL)
-    time.sleep(1)
+    esperar_simulador()
     raw = ModbusTcpClient("127.0.0.1", port=5020)
     raw.connect()
     try:
