@@ -21,12 +21,26 @@ A map `NAME: {...}`, one entry per PLC. The name must be an identifier (`T1`, `N
 
 | Key | Required | What it is |
 | --- | --- | --- |
-| `protocolo` | yes | How to talk to the PLC. Only `modbus` today |
-| `host`, `port` | yes | The PLC's address |
+| `protocolo` | yes | How to talk to the PLC: `modbus` or `opcua` |
+| `host`, `port` | yes, with Modbus | The PLC's address |
 | `max_state_age_ms` | no (250) | If more than this passes between reading the state and writing (for example, while waiting for an approval), RungGate reads and decides again. Between 50 and 2000 |
 | `timeout_s` | no (1) | Maximum wait for an answer. Without one, the write is logged as uncertain. Between 0.1 and 10 |
 | `supervise_stale_ms` | no (1000) | If the supervisor goes longer than this without completing a cycle over the equipment, only writes to the safe position are allowed. Between 200 and 10000 |
 | `latido` (heartbeat) | no | `{tag: NAME}`: a register of the equipment, read-only for the agent, where the supervisor writes a counter on every cycle |
+
+With `protocolo: opcua`, instead of `host` and `port`:
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `url` | yes | Server address: `opc.tcp://host:port/path` |
+| `seguridad` | yes | `{politica, modo}`. `modo` must be `SignAndEncrypt`; `politica`, one of `Aes256_Sha256_RsaPss`, `Aes128_Sha256_RsaOaep` or `Basic256Sha256` |
+| `certificado_servidor` | yes | The server's certificate (DER), pinned: RungGate talks to no other. Path relative to the folder of `tags.yaml` |
+| `huella_sha256` | recommended outside the lab | SHA-256 fingerprint of the server certificate. This puts the certificate inside the seal |
+| `certificado_cliente`, `clave_cliente` | yes | RungGate's certificate (DER) and private key (PEM, encrypted). Generated with `python -m runggate.pki cliente --dir <folder>` |
+| `clave_cliente_env` | no (`RUNGGATE_OPCUA_CLAVE_CERT`) | Environment variable holding the private key's password |
+| `usuario_env`, `contrasena_env` | yes | Environment variables holding the session user and password. Never an anonymous session |
+
+`max_state_age_ms`, `timeout_s`, `supervise_stale_ms` and `latido` work as with Modbus. A certificate other than the pinned one, an expired one, a node that does not exist or has another type, or a missing environment variable make the equipment **unusable** (see the README).
 
 A `tags.yaml` from before v0.7, with a single `plc: {host, port, ...}` section, loads as one piece of equipment called `plc` (warning `CONFIG-LEGACY`).
 
@@ -43,6 +57,8 @@ A map `NAME: {...}`. Names are unique across the whole file and must be identifi
 | `scale` | no (1) | Factor between the register and the engineering value: with `0.1`, register 655 is 65.5 |
 | `span` | recommended for analog tags | `[minimum, maximum]` of the engineering scale. The validator uses it to check ranges and envelopes |
 | `unit`, `desc` | no | Unit (up to 16 characters) and description (up to 120). They reach the agent, so line breaks are not allowed |
+
+On OPC UA equipment, `table`, `address` and `scale` are replaced by `nodo` (the NodeId, for example `"ns=2;s=T2.P3_RUN"`) and `ua_tipo` (`Boolean`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Float` or `Double`). On connect, RungGate checks that each node exists and has that type. The heartbeat must be `UInt16`, `UInt32` or `Int32`.
 
 Tags not in `tags.yaml` do not exist for RungGate: the agent cannot see them and any write to an unknown name is blocked.
 
@@ -91,6 +107,18 @@ lockout:
 
 `allow` is also each tag's **safe position**: the one RungGate uses when the supervisor is blind, when it has to revert a write, and the one the PLC should apply if it loses the heartbeat.
 
+### `sis`
+
+A map `EQUIPMENT: {...}` with the SIS state of each equipment that reports one.
+
+| Key | Required | What it is |
+| --- | --- | --- |
+| `sano` | yes | Boolean, read-only tag of the same equipment: true if the SIS is healthy (no bypass and no fault) |
+| `motivo` | yes | Text the agent receives when a write is blocked because of the SIS (up to 120 characters) |
+| `permitido` | no (the `lockout` stops, plus setting the lockout) | `TAG: value`: the only writes that pass while the SIS is not healthy or cannot be read. It is the equipment's safe state, and the engineer defines it for each process |
+
+RungGate never writes the `sano` tag: the validator rejects `permitido`, `lockout`, the supervisor or the heartbeat writing it.
+
 ### `supervise`
 
 Hazards the supervisor watches while equipment is running, even if nobody writes anything.
@@ -122,6 +150,7 @@ python -m runggate.validate                     # checks config/ and shows the f
 python -m runggate.validate --strict            # warnings fail too (this is how CI runs it)
 python -m runggate.validate --format json       # output for other tools
 python -m runggate.validate --sellar            # if there are no errors, writes config/sello.json
+python -m runggate.validate --conectar          # also connects to each equipment: certificates, credentials, nodes and types
 python -m runggate.validate --tags T --policy P --model M   # other files
 ```
 
@@ -148,6 +177,13 @@ Each finding has a level: **ERROR** (the configuration does not load), **ADVERTE
 | `CONFIG-LEGACY` | warning | Format from before v0.7 (`plc:` instead of `equipos:`) |
 | `HEARTBEAT-INVALID` | error | The heartbeat tag does not exist, belongs to other equipment or is not an unscaled numeric register |
 | `HEARTBEAT-WRITABLE` | error | The heartbeat tag is writable: the agent could forge it |
+| `OPCUA-NODE-INVALID` | error | An OPC UA tag whose `nodo` is not a NodeId, or an unknown `ua_tipo` |
+| `UA-TYPE-SPAN` | error | The span does not fit in the declared integer type |
+| `OPCUA-SECURITY` | error | Weak, unknown or unencrypted security policy |
+| `OPCUA-CERT` | error | Badly declared certificate or key path, or a fingerprint that is not SHA-256 |
+| `OPCUA-CREDENTIALS` | error | Credentials are not declared as environment variable names |
+| `OPCUA-CERT-NOT-SEALED` | warning | OPC UA server outside this machine without `huella_sha256`: the certificate is not in the seal |
+| `PLC-UNENCRYPTED` | warning | Modbus PLC outside this machine: Modbus neither encrypts nor authenticates, and the network has to cover that |
 | `POLICY-INVALID`, `POLICY-UNKNOWN-KEY` | error | The policy is not a map, has no rules or has unknown sections |
 | `RULE-INVALID`, `RULE-MISSING-KEY`, `RULE-UNKNOWN-KEY` | error | A malformed rule: a key is missing, an extra one is present, a value has the wrong type |
 | `RULE-UNKNOWN-TYPE` | error | Unknown rule type (the engine would silently ignore it) |
@@ -167,6 +203,10 @@ Each finding has a level: **ERROR** (the configuration does not load), **ADVERTE
 | `ENV-NO-SOURCE` | warning | It does not say where the limit comes from |
 | `ENV-OUTSIDE-SPAN` | warning | The envelope goes beyond the tag's scale |
 | `LOTO-INVALID`, `LOCKOUT-EQUIPO` | error | A malformed maintenance lockout, or one that allows writes to other equipment or writes that are not stops |
+| `SIS-INVALID` | error | A malformed `sis` entry: nonexistent equipment, a tag that is not boolean or belongs to other equipment, `permitido` with invalid tags or values |
+| `SIS-WRITABLE` | error | The SIS state tag is writable: the agent could forge it |
+| `SIS-TAG-WRITTEN` | error | Something in RungGate (`permitido`, lockout, supervisor or heartbeat) would write the SIS tag |
+| `SIS-NOTHING-ALLOWED` | warning | With the SIS not healthy no write at all would be allowed, not even a stop |
 
 **Gaps and contradictions** (searched for with the real engine, going through the states that matter)
 
@@ -197,3 +237,11 @@ Each finding has a level: **ERROR** (the configuration does not load), **ADVERTE
 | `SEAL-INVALID` | warning (error on startup) | The seal cannot be read |
 | `SEAL-MISMATCH` | warning (error on startup) | A file changed after it was sealed |
 | `SEALED` | info | With `--sellar`: the seal of the just-validated configuration was written |
+
+**Connection** (only with `--conectar`)
+
+| Code | Level | What it means |
+| --- | --- | --- |
+| `EQUIPO-UNUSABLE` | error | RungGate would leave the equipment unusable: different or expired certificate, missing node or wrong type, missing environment variable. Gives the reason |
+| `CONNECT-FAILED` | error | The equipment does not answer, rejects the session or cannot be read |
+| `CONNECT-OK` | info | The equipment connects and all its tags are read |

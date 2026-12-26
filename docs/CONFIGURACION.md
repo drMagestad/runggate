@@ -19,12 +19,26 @@ Un mapa `NOMBRE: {...}`, un equipo por PLC. El nombre tiene que ser un identific
 
 | Clave | Obligatoria | Qué es |
 | --- | --- | --- |
-| `protocolo` | sí | Cómo se habla con el PLC. Hoy solo `modbus` |
-| `host`, `port` | sí | Dirección del PLC |
+| `protocolo` | sí | Cómo se habla con el PLC: `modbus` u `opcua` |
+| `host`, `port` | sí, con Modbus | Dirección del PLC |
 | `max_state_age_ms` | no (250) | Si entre leer el estado y escribir pasa más que esto (por ejemplo, esperando una aprobación), RungGate vuelve a leer y a decidir. Entre 50 y 2000 |
 | `timeout_s` | no (1) | Espera máxima de una respuesta. Sin respuesta, la escritura queda como incierta. Entre 0,1 y 10 |
 | `supervise_stale_ms` | no (1000) | Si la vigilancia pasa más que esto sin completar un ciclo sobre el equipo, solo se permiten escrituras a la posición segura. Entre 200 y 10000 |
 | `latido` | no | `{tag: NOMBRE}`: un registro del equipo, de solo lectura para el agente, donde la vigilancia escribe un contador en cada ciclo |
+
+Con `protocolo: opcua`, en lugar de `host` y `port`:
+
+| Clave | Obligatoria | Qué es |
+| --- | --- | --- |
+| `url` | sí | Dirección del servidor: `opc.tcp://host:puerto/ruta` |
+| `seguridad` | sí | `{politica, modo}`. `modo` tiene que ser `SignAndEncrypt`; `politica`, una de `Aes256_Sha256_RsaPss`, `Aes128_Sha256_RsaOaep` o `Basic256Sha256` |
+| `certificado_servidor` | sí | Certificado (DER) del servidor, fijado: RungGate no habla con otro. Ruta relativa a la carpeta de `tags.yaml` |
+| `huella_sha256` | recomendada fuera del laboratorio | Huella SHA-256 del certificado del servidor. Así el certificado queda dentro del sello |
+| `certificado_cliente`, `clave_cliente` | sí | Certificado (DER) y clave privada (PEM, cifrada) de RungGate. Se generan con `python -m runggate.pki cliente --dir <carpeta>` |
+| `clave_cliente_env` | no (`RUNGGATE_OPCUA_CLAVE_CERT`) | Variable de entorno con la contraseña de la clave privada |
+| `usuario_env`, `contrasena_env` | sí | Variables de entorno con el usuario y la contraseña de la sesión. Nunca sesión anónima |
+
+`max_state_age_ms`, `timeout_s`, `supervise_stale_ms` y `latido` funcionan igual que con Modbus. Un certificado distinto del fijado, vencido, un nodo que no existe o de otro tipo, o una variable de entorno que falta dejan el equipo **inutilizable** (ver el README).
 
 Un `tags.yaml` anterior a la v0.7, con una sola sección `plc: {host, port, ...}`, se carga como un equipo llamado `plc` (advertencia `CONFIG-LEGACY`).
 
@@ -41,6 +55,8 @@ Un mapa `NOMBRE: {...}`. Los nombres son únicos en todo el archivo y tienen que
 | `scale` | no (1) | Factor entre el registro y el valor de ingeniería: con `0.1`, el registro 655 es 65,5 |
 | `span` | recomendado en tags analógicos | `[mínimo, máximo]` de la escala de ingeniería. El validador lo usa para revisar rangos y envolventes |
 | `unit`, `desc` | no | Unidad (hasta 16 caracteres) y descripción (hasta 120). Le llegan al agente, por eso no admiten saltos de línea |
+
+En un equipo OPC UA, `table`, `address` y `scale` se reemplazan por `nodo` (el NodeId, por ejemplo `"ns=2;s=T2.P3_RUN"`) y `ua_tipo` (`Boolean`, `Int16`, `UInt16`, `Int32`, `UInt32`, `Float` o `Double`). RungGate verifica al conectar que cada nodo exista y sea de ese tipo. El latido tiene que ser `UInt16`, `UInt32` o `Int32`.
 
 Los tags que no están en `tags.yaml` no existen para RungGate: el agente no los ve y cualquier escritura a un nombre desconocido se bloquea.
 
@@ -89,6 +105,18 @@ lockout:
 
 `allow` es también la **posición segura** de cada tag: la que usa RungGate cuando la vigilancia está ciega, cuando tiene que revertir una escritura y la que debería aplicar el PLC si pierde el latido.
 
+### `sis`
+
+Un mapa `EQUIPO: {...}` con el estado del SIS de cada equipo que lo informa.
+
+| Clave | Obligatoria | Qué es |
+| --- | --- | --- |
+| `sano` | sí | Tag booleano, de solo lectura, del mismo equipo: verdadero si el SIS está sano (sin bypass y sin falla) |
+| `motivo` | sí | Texto que recibe el agente cuando se bloquea por el SIS (hasta 120 caracteres) |
+| `permitido` | no (las paradas de `lockout`, más poner el bloqueo) | `TAG: valor`: las únicas escrituras que pasan mientras el SIS no está sano o no se puede leer. Es el estado seguro del equipo, y lo define el ingeniero para cada proceso |
+
+RungGate nunca escribe el tag `sano`: el validador rechaza que lo escriban `permitido`, `lockout`, la vigilancia o el latido.
+
 ### `supervise`
 
 Peligros que la vigilancia sigue mientras los equipos andan, aunque nadie escriba nada.
@@ -120,6 +148,7 @@ python -m runggate.validate                     # revisa config/ y muestra los h
 python -m runggate.validate --strict            # las advertencias también hacen fallar (así corre el CI)
 python -m runggate.validate --format json       # salida para otras herramientas
 python -m runggate.validate --sellar            # si no hay errores, escribe config/sello.json
+python -m runggate.validate --conectar          # además se conecta a cada equipo: certificados, credenciales, nodos y tipos
 python -m runggate.validate --tags T --policy P --model M   # otros archivos
 ```
 
@@ -146,6 +175,13 @@ Cada hallazgo tiene un nivel: **ERROR** (la configuración no carga), **ADVERTEN
 | `CONFIG-LEGACY` | advertencia | Formato anterior a la v0.7 (`plc:` en lugar de `equipos:`) |
 | `HEARTBEAT-INVALID` | error | El tag de latido no existe, es de otro equipo o no es un registro numérico sin escala |
 | `HEARTBEAT-WRITABLE` | error | El tag de latido es escribible: el agente podría falsificarlo |
+| `OPCUA-NODE-INVALID` | error | Un tag OPC UA con un `nodo` que no es un NodeId o un `ua_tipo` desconocido |
+| `UA-TYPE-SPAN` | error | El span no entra en el tipo entero declarado |
+| `OPCUA-SECURITY` | error | Política de seguridad débil, desconocida o sin cifrado |
+| `OPCUA-CERT` | error | Ruta de certificado o clave mal declarada, o una huella que no es SHA-256 |
+| `OPCUA-CREDENTIALS` | error | Las credenciales no se declaran como nombres de variables de entorno |
+| `OPCUA-CERT-NOT-SEALED` | advertencia | Servidor OPC UA fuera de esta máquina sin `huella_sha256`: el certificado no queda en el sello |
+| `PLC-UNENCRYPTED` | advertencia | PLC Modbus fuera de esta máquina: Modbus no cifra ni autentica, y eso lo tiene que resolver la red |
 | `POLICY-INVALID`, `POLICY-UNKNOWN-KEY` | error | La política no es un mapa, no tiene reglas o tiene secciones desconocidas |
 | `RULE-INVALID`, `RULE-MISSING-KEY`, `RULE-UNKNOWN-KEY` | error | Una regla mal formada: falta una clave, sobra una, un valor no tiene el tipo correcto |
 | `RULE-UNKNOWN-TYPE` | error | Tipo de regla desconocido (el motor la ignoraría en silencio) |
@@ -165,6 +201,10 @@ Cada hallazgo tiene un nivel: **ERROR** (la configuración no carga), **ADVERTEN
 | `ENV-NO-SOURCE` | advertencia | Falta decir de dónde sale el límite |
 | `ENV-OUTSIDE-SPAN` | advertencia | La envolvente sale de la escala del tag |
 | `LOTO-INVALID`, `LOCKOUT-EQUIPO` | error | Un bloqueo de mantenimiento mal formado, o que permite escrituras de otro equipo o que no son paradas |
+| `SIS-INVALID` | error | Una entrada de `sis` mal formada: equipo inexistente, tag que no es booleano o es de otro equipo, `permitido` con tags o valores inválidos |
+| `SIS-WRITABLE` | error | El tag del estado del SIS es escribible: el agente podría falsificarlo |
+| `SIS-TAG-WRITTEN` | error | Algo de RungGate (`permitido`, bloqueo, vigilancia o latido) escribiría el tag del SIS |
+| `SIS-NOTHING-ALLOWED` | advertencia | Con el SIS no sano no se permitiría ninguna escritura, ni siquiera parar |
 
 **Huecos y contradicciones** (se buscan con el motor real, recorriendo los estados que importan)
 
@@ -195,3 +235,11 @@ Cada hallazgo tiene un nivel: **ERROR** (la configuración no carga), **ADVERTEN
 | `SEAL-INVALID` | advertencia (error al arrancar) | El sello no se puede leer |
 | `SEAL-MISMATCH` | advertencia (error al arrancar) | Un archivo cambió después de sellarse |
 | `SEALED` | info | Con `--sellar`: se escribió el sello de la configuración recién validada |
+
+**Conexión** (solo con `--conectar`)
+
+| Código | Nivel | Qué significa |
+| --- | --- | --- |
+| `EQUIPO-UNUSABLE` | error | RungGate dejaría el equipo inutilizable: certificado distinto o vencido, nodo inexistente o de otro tipo, variable de entorno que falta. Dice el motivo |
+| `CONNECT-FAILED` | error | El equipo no responde, rechaza la sesión o no se puede leer |
+| `CONNECT-OK` | info | El equipo conecta y se leen todos sus tags |
