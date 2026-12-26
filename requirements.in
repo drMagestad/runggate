@@ -5,3 +5,6 @@ pymodbus>=3.16,<4
 mcp>=2.3,<3
 pyyaml>=6
 uvicorn>=0.30
+# v0.8: OPC UA (LGPL-3.0, se usa como biblioteca sin modificar; ver NOTICE) y certificados.
+asyncua>=3.0.1,<4
+cryptography>=44

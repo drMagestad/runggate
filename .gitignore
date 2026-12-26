@@ -17,3 +17,7 @@ llm_bench/tareas.privado.yaml
 # v0.6: tokens de agentes (solo hashes, pero no van al repo) y registros archivados
 tokens*.json
 audit*.jsonl.*
+
+# v0.8: certificados y credenciales OPC UA (los de laboratorio se generan solos)
+config/pki/
+*.pem

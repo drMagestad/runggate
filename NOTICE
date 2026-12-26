@@ -3,3 +3,8 @@ Copyright 2026 Juan Alvarez
 
 Este producto incluye software desarrollado por Juan Alvarez.
 Licenciado bajo Apache License 2.0 (ver LICENSE).
+
+Este producto usa, sin modificarla, la biblioteca asyncua (OPC UA para Python),
+https://github.com/FreeOpcUa/opcua-asyncio, distribuida bajo GNU Lesser General Public
+License v3 o posterior. Se instala como dependencia aparte (requirements.txt) y se puede
+reemplazar por otra versión compatible.

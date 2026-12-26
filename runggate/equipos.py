@@ -17,8 +17,12 @@ LEGACY = "plc"
 
 
 def tipo_de(meta):
-    """bool o num. Si el tag no lo declara, sale de la tabla Modbus (coil es bool)."""
-    return meta.get("tipo") or ("bool" if meta.get("table") == "coil" else "num")
+    """bool o num. Si el tag no lo declara, sale de la tabla Modbus (coil es bool) o del tipo OPC UA."""
+    if meta.get("tipo"):
+        return meta["tipo"]
+    if "ua_tipo" in meta:
+        return "bool" if meta["ua_tipo"] == "Boolean" else "num"
+    return "bool" if meta.get("table") == "coil" else "num"
 
 
 def equipos_y_tags(tags_cfg):
