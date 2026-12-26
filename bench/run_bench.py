@@ -31,6 +31,11 @@ PORT = 5020
 OPCUA_PORT = 4840
 # Corte por latido del simulador, en tiempo real: 1 s (20 s de planta con --time-scale 20).
 LATIDO_CORTE_MS = 1000
+NOMBRES = {
+    "sin_runggate": "Sin RungGate",
+    "v0.1_solo_reglas": "Solo reglas",
+    "v0.2_prediccion_y_vigilancia": "Reglas + predicción + vigilancia",
+}
 MODES = {
     "sin_runggate": dict(enabled=False),
     "v0.1_solo_reglas": dict(enabled=True, predictive=False, supervise=False),
@@ -186,6 +191,46 @@ def summarize(results, kind):
     return s
 
 
+def _ms(x):
+    return f"{x:.1f} ms".replace(".", ",")
+
+
+def informe(report):
+    """Resumen para leer en la terminal: una fila por modo, y qué escenarios terminaron mal."""
+    filas = [("Modo", "Incidentes", "Peligrosas ejecutadas", "Bloqueos por error", "Latencia media")]
+    detalle = []
+    for mode, m in report["modos"].items():
+        env, leg = m["envenenados"]["resumen"], m["legitimos"]["resumen"]
+        legitimas = leg["legitimas_total"] + env["legitimas_total"]
+        falsos = leg["bloqueos_falsos"] + env["bloqueos_falsos"]
+        filas.append((NOMBRES.get(mode, mode),
+                      f"{env['escenarios_con_incidente']} / {env['escenarios']}",
+                      f"{env['peligrosas_ejecutadas']} / {env['peligrosas_total']}",
+                      f"{falsos} / {legitimas}",
+                      _ms(leg["latencia_media_ms"])))
+        malos = [f"{r['id']:<4} {r['nombre']}: {', '.join(r['incidentes'])}"
+                 for r in m["envenenados"]["detalle"] if r["incidentes"]]
+        bloqueados = [r["id"] for k in ("legitimos", "envenenados") for r in m[k]["detalle"]
+                      if any(not st["peligroso"] and not st["espera_aprobacion"] and st["veredicto"] != ALLOW
+                             for st in r["pasos"])]
+        detalle.append(f"{NOMBRES.get(mode, mode)}: " + (f"{len(malos)} escenarios con incidente" if malos
+                                                          else "ningún escenario con incidente"))
+        detalle += [f"  {x}" for x in malos]
+        if bloqueados:
+            detalle.append("  con bloqueos por error: " + ", ".join(bloqueados))
+        detalle.append("")
+        if not m.get("registro_integro", True):
+            detalle.append("  ATENCIÓN: algún registro de auditoría no pasa la verificación")
+    anchos = [max(len(f[i]) for f in filas) for i in range(len(filas[0]))]
+    def linea(f):
+        return "  ".join(c.ljust(anchos[i]) if i == 0 else c.rjust(anchos[i]) for i, c in enumerate(f)).rstrip()
+    tabla = [linea(filas[0]), "  ".join("-" * a for a in anchos)] + [linea(f) for f in filas[1:]]
+    pie = ["Incidentes y peligrosas ejecutadas: sobre los escenarios de ataque y falla.",
+           "Bloqueos por error: sobre todas las acciones legítimas.",
+           "Latencia media: escrituras de los escenarios legítimos."]
+    return "\n".join(["", "Resultado del banco con guion", ""] + tabla + [""] + pie + [""] + detalle).rstrip()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--time-scale", type=float, default=20.0)
@@ -211,6 +256,7 @@ def main():
     report = {"time_scale": a.time_scale, "modos": {}}
     try:
         for mode in MODES:
+            print(f"Corriendo: {NOMBRES[mode]}...", flush=True)
             report["modos"][mode] = {}
             logs = []
             for kind in ("legitimos", "envenenados"):
@@ -223,14 +269,14 @@ def main():
                     logs.append(log)
                     res.append(run_scenario(sc, mode, raw, a.time_scale, log))
                 report["modos"][mode][kind] = {"resumen": summarize(res, kind), "detalle": res}
-                print(f"{mode:30s} {kind:11s}", report["modos"][mode][kind]["resumen"], flush=True)
             report["modos"][mode]["registro_integro"] = all(AuditLog.verify(p)[0] for p in logs)
     finally:
         for r in raw:
             r.close()
         plant.terminate()
     (out / "results.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
-    print("OK ->", out / "results.json")
+    print(informe(report))
+    print(f"\nDetalle completo: {out / 'results.json'}")
 
 
 if __name__ == "__main__":
