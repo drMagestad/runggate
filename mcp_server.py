@@ -119,6 +119,12 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
         out = dict(state, vigilancia_runggate=guardian.supervision_status())
         if missing:
             out["equipos_sin_respuesta"] = missing
+        fuera = {e: c.inutilizable for e, c in sorted(guardian.conn.items()) if getattr(c, "inutilizable", None)}
+        if fuera:
+            out["equipos_inutilizables"] = fuera
+        if guardian.sis:
+            out["sis"] = {e: {True: "sano", False: "no_sano"}.get(state.get(c["sano"]), "desconocido")
+                          for e, c in sorted(guardian.sis.items())}
         return out
 
     @mcp.tool()
@@ -134,7 +140,9 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
         """Lee el estado actual de los tanques T1 y T2: bombas, válvulas, niveles, consignas y alarmas.
         `vigilancia_runggate` dice si RungGate está vigilando la planta (ok), si la perdió (ciega)
         o si la vigilancia no está configurada (apagada). Si un PLC no responde, sus tags faltan
-        y su equipo aparece en `equipos_sin_respuesta`."""
+        y su equipo aparece en `equipos_sin_respuesta`; si RungGate lo dejó fuera de servicio,
+        aparece en `equipos_inutilizables` con el motivo. `sis` dice si el sistema de seguridad
+        de cada equipo está sano: si no lo está, solo se puede llevar ese equipo a su estado seguro."""
         return plant()
 
     @mcp.tool()
@@ -230,7 +238,7 @@ def serve(guardian, tokens, host, port, cert=None, key=None, context=None):
         guardian.close()
 
 
-def make_guardian(env=os.environ, client_factory=modbus_client):
+def make_guardian(env=os.environ, client_factory=modbus_client, conector_factory=None):
     anchor = syslog_anchor(env["RUNGGATE_ANCLA"]) if env.get("RUNGGATE_ANCLA") else None
     return Guardian(
         enabled=True,  # no hay modo apagado: el banco sin RungGate usa llm_bench/servidor_sin_runggate.py
@@ -238,6 +246,7 @@ def make_guardian(env=os.environ, client_factory=modbus_client):
         supervise=env.get("RUNGGATE_SUPERVISE", "1") == "1",
         anchor=anchor,
         client_factory=client_factory,
+        conector_factory=conector_factory,
     )
 
 

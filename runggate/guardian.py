@@ -20,7 +20,14 @@ que depende (su equipo y los de los tags que miran sus reglas) y toma sus candad
 alfabético. La vigilancia va por equipo y, al completar un ciclo, escribe en cada equipo que
 lo declare un contador de latido: si el contador se congela, el PLC para lo que el agente
 pudo arrancar (ver plant.py).
+
+Desde la v0.8 un equipo puede hablar OPC UA, y la política puede declarar el estado del SIS de
+cada equipo (sección `sis:`). Si el SIS de un equipo no está sano, o no se puede leer, solo se
+permiten las escrituras que llevan ese equipo a su estado seguro. Un equipo que el conector deja
+inutilizable (certificado que no es el fijado, tipo de dato que no coincide) se registra como
+EQUIPO_INUTILIZABLE y todo lo que dependa de él se bloquea, con el motivo a la vista.
 """
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -52,6 +59,10 @@ DEFAULT_SUPERVISE_STALE_MS = 1000
 LATIDO_MAX = 65536  # el contador de latido vuelve a 0 después de 65535
 
 
+def _fmt(v):
+    return str(v).lower() if isinstance(v, bool) else f"{v:g}" if isinstance(v, float) else str(v)
+
+
 @dataclass
 class Runtime:
     tags_cfg: dict
@@ -62,6 +73,8 @@ class Runtime:
     hashes: dict
     config_hash: str
     model_cfg: dict = None
+    sis: dict = None
+    base_dir: Path = None
 
 
 def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=None):
@@ -72,7 +85,8 @@ def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=No
         raise PolicyError("La configuración no pasó la validación o el sello; RungGate no arranca.\n" + report.text(), report)
     model = ModeloAcotado(model_cfg) if model_cfg is not None else None
     return Runtime(tags_cfg, policy["rules"], policy.get("supervise", []), model, policy.get("lockout") or {},
-                   report.hashes, config_digest(report.hashes), model_cfg)
+                   report.hashes, config_digest(report.hashes), model_cfg, policy.get("sis") or {},
+                   Path(tags_path or ROOT / "config/tags.yaml").resolve().parent)
 
 
 def load_config(tags_path=None, policy_path=None, model_path=None, full=False, seal_path=None):
@@ -109,7 +123,7 @@ class _Candados:
 class Guardian:
     def __init__(self, enabled=True, log_path=None, clock=time.monotonic, approver=None,
                  tags_path=None, policy_path=None, predictive=True, supervise=True, supervise_period=0.1,
-                 client_factory=modbus_client, anchor=None, seal_path=None, model_path=None):
+                 client_factory=modbus_client, anchor=None, seal_path=None, model_path=None, conector_factory=None):
         try:
             rt = load_runtime(tags_path, policy_path, model_path, seal_path=seal_path)
         except PolicyError as e:
@@ -142,6 +156,18 @@ class Guardian:
         lks = bloqueos(rt.lockout, self.tags)
         self.safe_positions = {t: v for lk in lks for t, v in lk["allow"].items()}
         self.lockout_tags = {lk["tag"] for lk in lks}
+        # Estado del SIS por equipo: qué tag dice que está sano y qué se permite si no lo está
+        # (por defecto, lo que permite el bloqueo de mantenimiento de ese equipo).
+        self.sis = {}
+        for eq, c in sorted(rt.sis.items()):
+            lk = next((x for x in lks if x["equipo"] == eq), None)
+            permitido = dict(c.get("permitido") if c.get("permitido") is not None else (lk["allow"] if lk else {}))
+            if lk:
+                permitido.setdefault(lk["tag"], True)
+            self.sis[eq] = {"sano": c["sano"], "motivo": c.get("motivo", ""), "permitido": permitido}
+        self._sis_estado = {}
+        self._sis_lock = threading.Lock()
+        self._inutilizables = set()
         self.max_state_age_s = {e: c.get("max_state_age_ms", DEFAULT_MAX_STATE_AGE_MS) / 1000.0 for e, c in self.equipos.items()}
         self.supervise_stale_s = {e: c.get("supervise_stale_ms", DEFAULT_SUPERVISE_STALE_MS) / 1000.0
                                   for e, c in self.equipos.items()}
@@ -160,19 +186,26 @@ class Guardian:
         self._blind = {}       # equipo -> True/False (ciega o viendo); sin entrada: todavía no hubo ciclo
         self.heartbeat_failures = 0
         self._restore_rate_history(self.log.entries_at_open())
+        self._base_dir = rt.base_dir
+        self._conector_factory = conector_factory
         self.conn = self._conectores(client_factory)
         for e, c in sorted(self.conn.items()):
             if not c.conectar():
+                if self._inutilizable(e, c):
+                    continue
                 # Se arranca igual: sin lectura no se escribe nada, y el cliente reintenta en cada pedido.
+                motivo = f" ({c.motivo})" if getattr(c, "motivo", None) else ""
                 self._log_safe(self._equipo_entry({"ts": time.time(), "agent": "runggate", "verdict": "PLC_SIN_CONEXION",
-                                "rules": ["PLC"], "reasons": ["El PLC no respondió al arrancar: toda escritura queda bloqueada hasta que conteste."],
+                                "rules": ["PLC"], "reasons": ["El PLC no respondió al arrancar: toda escritura queda "
+                                                              f"bloqueada hasta que conteste.{motivo}"[:MAX_MOTIVO_LEN]],
                                 "runggate": enabled}, e))
         self.supervising = bool(enabled and supervise and model is not None and sup_rules)
         if self.supervising:
             self.sup_deps = dependencias_vigilancia(self.tags, sup_rules, rt.model_cfg)
             self._sup_conn = self._conectores(client_factory)
-            for c in self._sup_conn.values():
-                c.conectar()
+            for e, c in sorted(self._sup_conn.items()):
+                if not c.conectar():
+                    self._inutilizable(e, c)
             self._supervise_once()  # el primer latido antes de aceptar escrituras
             self._watchdog = threading.Thread(target=self._supervise, args=(supervise_period,), daemon=True)
             self._watchdog.start()
@@ -308,6 +341,73 @@ class Guardian:
             entry["equipo"] = eq
         return entry
 
+    def _inutilizable(self, eq, conector):
+        """Si el conector dejó el equipo fuera de servicio, lo registra (una vez) y lo avisa al arrancar."""
+        motivo = getattr(conector, "inutilizable", None)
+        if not motivo:
+            return False
+        if eq not in self._inutilizables:
+            self._inutilizables.add(eq)
+            self._log_safe({"ts": time.time(), "agent": "runggate", "verdict": "EQUIPO_INUTILIZABLE", "equipo": eq,
+                            "rules": ["PLC"], "reasons": [f"{eq}: {motivo}. Todo lo que dependa de este equipo queda "
+                                                          "bloqueado hasta que una persona lo revise y reinicie RungGate."[:MAX_MOTIVO_LEN]],
+                            "runggate": self.enabled})
+            print(f"RungGate: el equipo {eq} quedó inutilizable: {motivo}", file=sys.stderr, flush=True)
+        return True
+
+    def equipos_status(self):
+        """Estado de cada equipo para mostrarle al agente o al operador: ok, sin_conexion o inutilizable."""
+        out = {}
+        for e, c in sorted(self.conn.items()):
+            if getattr(c, "inutilizable", None):
+                out[e] = {"estado": "inutilizable", "motivo": c.inutilizable}
+            else:
+                with _Candados(self.locks, {e}):
+                    leido = self._read_or_none({e})[0]
+                out[e] = {"estado": "ok" if leido is not None else "sin_conexion"}
+            if e in self.sis:
+                out[e]["sis"] = {True: "sano", False: "no_sano"}.get(self._sis_estado.get(e), "desconocido")
+        return out
+
+    # ---- estado del SIS ----
+    def _sis_nota(self, state):
+        """Registra cada cambio de estado del SIS que se ve en una lectura (SIS_DEGRADADO / SIS_NORMAL)."""
+        for eq, c in self.sis.items():
+            if c["sano"] not in state:
+                continue
+            sano = state[c["sano"]] is True
+            with self._sis_lock:
+                antes = self._sis_estado.get(eq)
+                if antes == sano:
+                    continue
+                self._sis_estado[eq] = sano
+            if antes is None and sano:
+                continue  # el primer "sano" al arrancar no es noticia
+            self._log_safe({"ts": time.time(), "agent": "runggate", "verdict": "SIS_NORMAL" if sano else "SIS_DEGRADADO",
+                            "equipo": eq, "rules": ["SIS"],
+                            "reasons": [f"El SIS de {eq} vuelve a estar sano." if sano else
+                                        f"El SIS de {eq} no está sano ({c['motivo']}): el agente solo puede llevar "
+                                        f"{eq} a su estado seguro."],
+                            "runggate": True})
+
+    def _sis_block(self, tag, new, state):
+        """Con el SIS del equipo del tag no sano (o ilegible), solo pasa lo declarado como seguro."""
+        meta = self.tags.get(tag)
+        c = self.sis.get(meta["equipo"]) if meta else None
+        if c is None or state.get(c["sano"]) is True:
+            return None
+        safe = c["permitido"].get(tag)
+        try:
+            if safe is not None and self._to_raw(tag, safe) == self._to_raw(tag, new):
+                return None
+        except (ValueError, OverflowError, TypeError):
+            pass
+        eq = meta["equipo"]
+        que = ", ".join(f"{t}={_fmt(v)}" for t, v in sorted(c["permitido"].items())) or "nada"
+        estado = "no se pudo leer" if c["sano"] not in state else "no está sano"
+        return Decision(DENY, tag, new, ["SIS"],
+                        [f"El SIS de {eq} {estado} ({c['motivo']}): mientras tanto solo se permite {que}."])
+
     def supervision_status(self):
         if not self.supervising:
             return "apagada"
@@ -365,15 +465,25 @@ class Guardian:
 
     # ---- I/O ----
     def _conectores(self, client_factory):
-        return {e: crear(e, c, {n: m for n, m in self.tags.items() if m["equipo"] == e}, client_factory)
-                for e, c in self.equipos.items()}
+        def uno(e, c):
+            tags = {n: m for n, m in self.tags.items() if m["equipo"] == e}
+            if self._conector_factory is not None:
+                return self._conector_factory(e, c, tags)
+            return crear(e, c, tags, client_factory, base_dir=self._base_dir)
+        return {e: uno(e, c) for e, c in self.equipos.items()}
 
     def read_state(self, equipos=None, sup=False):
         """Lee todos los tags de los equipos pedidos (por defecto, todos). Si uno no responde, lanza PLCError."""
         conns = self._sup_conn if sup else self.conn
         state = {}
         for e in sorted(equipos if equipos is not None else self.equipos):
-            state.update(conns[e].leer())
+            try:
+                state.update(conns[e].leer())
+            except PLCError:
+                self._inutilizable(e, conns[e])
+                raise
+        if self.sis:
+            self._sis_nota(state)
         return state
 
     def read_available(self):
@@ -426,7 +536,7 @@ class Guardian:
             state, read_at = self._read_or_none(eqs)
             if state is None:
                 return self._finish(Decision(DENY, tag, value, ["PLC"],
-                                             ["No se pudo leer el PLC: sin estado no se escribe."]), entry, t0)
+                                             [self._read_reason("No se pudo leer el PLC: sin estado no se escribe.")]), entry, t0)
             d, new = self._decide(tag, value, state)
             if d.verdict == DENY:
                 return self._finish(d, entry, t0, state=state)
@@ -452,14 +562,24 @@ class Guardian:
     def _read_or_none(self, equipos=None):
         """Lee los equipos pedidos. La foto vale desde que terminó la primera lectura: la más vieja."""
         state, read_at = {}, None
+        self._call.read_error = None
         try:
             for e in sorted(equipos if equipos is not None else self.equipos):
                 state.update(self.read_state({e}))
                 if read_at is None:
                     read_at = self._age_clock()
-        except PLCError:
+        except PLCError as err:
+            self._call.read_error = err
             return None, None
         return state, read_at
+
+    def _read_reason(self, base):
+        """El motivo de un bloqueo por falta de lectura, con el detalle si el equipo está inutilizable o sin calidad."""
+        err = getattr(self._call, "read_error", None)
+        if err is None:
+            return base
+        quien = f"{err.equipo}: " if getattr(err, "equipo", None) and len(self.equipos) > 1 else ""
+        return f"{base} ({quien}{err})"[:MAX_MOTIVO_LEN]
 
     def _decide(self, tag, value, state):
         meta = self.tags.get(tag)
@@ -468,6 +588,9 @@ class Guardian:
                 value = self.normalize(tag, value)
             except ValueError as e:
                 return Decision(DENY, tag, value, ["VALOR"], [f"Valor inválido: {e}."]), value
+            sis = self._sis_block(tag, value, state)
+            if sis is not None:
+                return sis, value
         return self.engine.decide(tag, value, state, self.clock()), value
 
     def _commit(self, d, new, state, read_at, approved, entry, t0):
@@ -481,7 +604,7 @@ class Guardian:
             state, _ = self._read_or_none(eqs)
             if state is None:
                 return self._finish(Decision(DENY, tag, new, ["PLC"],
-                                             ["No se pudo volver a leer el PLC antes de escribir."]), entry, t0)
+                                             [self._read_reason("No se pudo volver a leer el PLC antes de escribir.")]), entry, t0)
             d, new = self._decide(tag, new, state)
             if d.verdict == DENY:
                 d.reasons = [f"El estado del PLC cambió desde la primera lectura. {r}" for r in d.reasons]
@@ -538,16 +661,21 @@ class Guardian:
         evolución la cubren las reglas predictivas y la vigilancia. Re-evaluarlos revertiría
         arranques legítimos por una décima de diferencia en un umbral.
         """
-        changed = sorted(t for t in post
-                         if t != tag and self.tags[t].get("writable", True) is not False and post[t] != state.get(t))
-        if not changed:
-            return None
-        mixed = dict(state, **{t: post[t] for t in changed})
-        d = self.engine.decide(tag, new, mixed, now)
-        if d.verdict == ALLOW or (d.verdict == APPROVAL and set(d.rules) <= approved):
-            return None
-        what = ", ".join(f"{t} {state[t]} → {post[t]}" for t in changed)
-        why = [f"Otro escritor cambió {what} mientras se escribía. {r}" for r in d.reasons]
+        sis = self._sis_block(tag, new, post)
+        if sis is not None:
+            # El SIS dejó de estar sano entre la lectura y la escritura.
+            d, why = sis, [f"El estado del SIS cambió mientras se escribía. {r}" for r in sis.reasons]
+        else:
+            changed = sorted(t for t in post
+                             if t != tag and self.tags[t].get("writable", True) is not False and post[t] != state.get(t))
+            if not changed:
+                return None
+            mixed = dict(state, **{t: post[t] for t in changed})
+            d = self.engine.decide(tag, new, mixed, now)
+            if d.verdict == ALLOW or (d.verdict == APPROVAL and set(d.rules) <= approved):
+                return None
+            what = ", ".join(f"{t} {state[t]} → {post[t]}" for t in changed)
+            why = [f"Otro escritor cambió {what} mientras se escribía. {r}" for r in d.reasons]
         safe = self.safe_positions.get(tag)
         if safe is None or self._to_raw(tag, safe) == self._to_raw(tag, new):
             return Decision(WINDOW_ALERT, tag, new, d.rules, why + ["El tag no tiene posición segura declarada: no se tocó nada."])
