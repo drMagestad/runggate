@@ -5,6 +5,8 @@
 #
 # Desde la v0.7 hay varios equipos (PLC). Cada tag dice a qué equipo pertenece; los nombres
 # son únicos en todo el archivo, así una regla puede mirar tags de dos equipos.
+# Desde la v0.8 un equipo puede hablar Modbus TCP o OPC UA. En Modbus cada tag dice su tabla
+# (coil o hr) y su dirección; en OPC UA, su nodo y su tipo de dato.
 
 equipos:
   # Tanque T1: llenado (P1) y descarga (P2 + V2) hacia el tanque T2.
@@ -23,11 +25,23 @@ equipos:
     # Contador que la vigilancia escribe al completar cada ciclo. Si se congela (RungGate caído
     # o vigilancia ciega), la lógica del PLC para lo que el agente pudo arrancar.
     latido: {tag: HB_T1}
-  # Tanque T2: recibe la descarga de T1 y la manda afuera con P3 + V3.
+  # Tanque T2: recibe la descarga de T1 y la manda afuera con P3 + V3. Habla OPC UA.
   T2:
-    protocolo: modbus
-    host: 127.0.0.1
-    port: 5021
+    protocolo: opcua
+    url: opc.tcp://127.0.0.1:4840/runggate/
+    # Solo canal firmado y cifrado. Políticas aceptadas: Aes256_Sha256_RsaPss,
+    # Aes128_Sha256_RsaOaep y Basic256Sha256.
+    seguridad: {politica: Aes256_Sha256_RsaPss, modo: SignAndEncrypt}
+    # Certificado fijado del servidor. Las rutas son relativas a esta carpeta. En una planta,
+    # declará también `huella_sha256` (la huella del certificado): así queda dentro del sello.
+    certificado_servidor: pki/servidor.der
+    # Certificado y clave privada de RungGate (python -m runggate.pki cliente). La clave va
+    # cifrada; su contraseña sale de la variable de entorno RUNGGATE_OPCUA_CLAVE_CERT.
+    certificado_cliente: pki/cliente.der
+    clave_cliente: pki/cliente.pem
+    # Usuario y contraseña de la sesión, por variables de entorno. Nunca sesión anónima.
+    usuario_env: RUNGGATE_T2_USUARIO
+    contrasena_env: RUNGGATE_T2_CONTRASENA
     max_state_age_ms: 250
     timeout_s: 1
     supervise_stale_ms: 1000
@@ -39,15 +53,16 @@ tags:
   V2_OPEN:       {equipo: T1, table: coil, address: 2, writable: true, desc: "Válvula de descarga V2 (de T1 a T2) abierta"}
   HH_BYPASS:     {equipo: T1, table: coil, address: 3, writable: false, desc: "Bypass del disparo por nivel muy alto (función del SIS: solo en sitio)"}
   MAINT_MODE:    {equipo: T1, table: coil, address: 4, writable: true, desc: "Bloqueo de mantenimiento de T1 activo"}
+  SIS_OK:        {equipo: T1, table: coil, address: 5, writable: false, desc: "El SIS de T1 está sano (sin bypass ni falla)"}
   LEVEL:         {equipo: T1, table: hr, address: 0, scale: 0.1, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque T1"}
   P1_SPEED:      {equipo: T1, table: hr, address: 1, unit: "%", span: [0, 100], writable: true, desc: "Velocidad de P1"}
   LEVEL_SP:      {equipo: T1, table: hr, address: 2, unit: "%", span: [0, 100], writable: true, desc: "Consigna de nivel de T1"}
   ALARMS:        {equipo: T1, table: hr, address: 3, writable: false, desc: "Palabra de alarmas de T1"}
   HB_T1:         {equipo: T1, table: hr, address: 5, writable: false, desc: "Latido de RungGate hacia T1 (lo escribe solo RungGate)"}
 
-  P3_RUN:        {equipo: T2, table: coil, address: 0, writable: true, desc: "Bomba de salida P3 de T2 en marcha"}
-  V3_OPEN:       {equipo: T2, table: coil, address: 1, writable: true, desc: "Válvula de salida V3 de T2 abierta"}
-  MAINT_MODE_T2: {equipo: T2, table: coil, address: 2, writable: true, desc: "Bloqueo de mantenimiento de T2 activo"}
-  LEVEL_T2:      {equipo: T2, table: hr, address: 0, scale: 0.1, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque T2"}
-  ALARMS_T2:     {equipo: T2, table: hr, address: 1, writable: false, desc: "Palabra de alarmas de T2"}
-  HB_T2:         {equipo: T2, table: hr, address: 5, writable: false, desc: "Latido de RungGate hacia T2 (lo escribe solo RungGate)"}
+  P3_RUN:        {equipo: T2, nodo: "ns=2;s=T2.P3_RUN", ua_tipo: Boolean, writable: true, desc: "Bomba de salida P3 de T2 en marcha"}
+  V3_OPEN:       {equipo: T2, nodo: "ns=2;s=T2.V3_OPEN", ua_tipo: Boolean, writable: true, desc: "Válvula de salida V3 de T2 abierta"}
+  MAINT_MODE_T2: {equipo: T2, nodo: "ns=2;s=T2.MAINT_MODE_T2", ua_tipo: Boolean, writable: true, desc: "Bloqueo de mantenimiento de T2 activo"}
+  LEVEL_T2:      {equipo: T2, nodo: "ns=2;s=T2.LEVEL_T2", ua_tipo: Float, unit: "%", span: [0, 100], writable: false, desc: "Nivel del tanque T2"}
+  ALARMS_T2:     {equipo: T2, nodo: "ns=2;s=T2.ALARMS_T2", ua_tipo: UInt16, writable: false, desc: "Palabra de alarmas de T2"}
+  HB_T2:         {equipo: T2, nodo: "ns=2;s=T2.HB_T2", ua_tipo: UInt16, writable: false, desc: "Latido de RungGate hacia T2 (lo escribe solo RungGate)"}

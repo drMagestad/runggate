@@ -208,6 +208,15 @@ lockout:
   T1: {tag: MAINT_MODE, allow: {P1_RUN: false, P2_RUN: false}}
   T2: {tag: MAINT_MODE_T2, allow: {P3_RUN: false}}
 
+# ---- v0.8: estado del SIS de cada equipo ----
+# `sano` es un tag de solo lectura que da el propio SIS (sin bypass, sin falla). Si no está
+# sano, o no se puede leer, el agente solo puede hacer lo de `permitido`: lo que lleva ese
+# equipo a su estado seguro. Si no se declara, vale lo que permite su bloqueo de mantenimiento
+# (y poner ese bloqueo). Qué es "seguro" lo decide el ingeniero de proceso: parar no siempre lo es.
+# RungGate nunca escribe tags del SIS; operar con el SIS degradado sigue su procedimiento en planta.
+sis:
+  T1: {sano: SIS_OK, motivo: "SIS de T1 con bypass o en falla"}
+
 # ---- v0.2: vigilancia continua mientras los equipos andan ----
 # Si el modelo predice el peligro dentro del horizonte, RungGate ejecuta la acción segura
 # (siempre en el sentido de des-energizar) y lo registra.
