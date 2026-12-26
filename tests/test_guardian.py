@@ -17,7 +17,7 @@ from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
 from runggate.guardian import (EXECUTED, NOT_CONFIRMED, REVERTED, WINDOW_ALERT, WRITE_FAILED,  # noqa: E402
                                WRITE_UNCERTAIN, AuditLog, Guardian)
 
-COIL = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
+COIL = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4, "SIS_OK": 5}
 HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2}
 
 
@@ -41,6 +41,7 @@ class FakePLC:
         self.hr[HR["LEVEL"]] = 400
         self.hr[HR["P1_SPEED"]] = 50
         self.hr[HR["LEVEL_SP"]] = 50
+        self.coils[COIL["SIS_OK"]] = True  # el SIS de T1 sano, como en el simulador
         self.lock = threading.RLock()
         self.write_mode = "ok"       # ok | exception | timeout
         self.override = {}           # coil -> valor que la "lógica del PLC" deja tras una escritura
@@ -120,8 +121,29 @@ class FakePLC:
 
 
 def por_puerto(plc, plc_t2):
-    """client_factory que da el PLC de T1 (puerto 5020) o el de T2 (5021) según config/tags.yaml."""
+    """client_factory que da el PLC de T1 (puerto 5020) o el de T2 (5021)."""
     return lambda host, port, timeout: plc_t2 if port == 5021 else plc
+
+
+def _mapa_modbus_t2():
+    """Desde la v0.8, T2 habla OPC UA. En los tests se lo atiende por Modbus con el mismo mapa
+    de registros del simulador (plant.NODOS_T2), así el PLC falso sirve para los dos tanques."""
+    import plant
+    return {tag: {"table": tabla, "address": addr, **({"scale": esc} if esc else {})}
+            for tag, _, _, (tabla, addr, esc) in plant.NODOS_T2}
+
+
+def por_equipo(plc, plc_t2):
+    """conector_factory: T1 por Modbus contra `plc`; T2 contra `plc_t2` con el mapa del simulador."""
+    from runggate.conectores.modbus import ModbusConector
+    mapa = _mapa_modbus_t2()
+
+    def fabrica(nombre, cfg, tags):
+        if cfg.get("protocolo", "modbus") == "opcua":
+            tags = {t: dict(m, **mapa[t]) for t, m in tags.items()}
+            return ModbusConector(nombre, {"host": "t2", "port": 5021}, tags, lambda *a: plc_t2)
+        return ModbusConector(nombre, cfg, tags, por_puerto(plc, plc_t2))
+    return fabrica
 
 
 class Clock:
@@ -148,7 +170,7 @@ def make(plc, plc_t2, tmp_path):
 
     def _make(**kw):
         kw.setdefault("supervise", False)
-        g = Guardian(log_path=tmp_path / "audit.jsonl", client_factory=por_puerto(plc, plc_t2), **kw)
+        g = Guardian(log_path=tmp_path / "audit.jsonl", conector_factory=por_equipo(plc, plc_t2), **kw)
         made.append(g)
         return g
 

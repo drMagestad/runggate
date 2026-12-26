@@ -19,7 +19,7 @@ from runggate.engine import ALLOW, DENY, ProcessModel  # noqa: E402
 from runggate.equipos import ModeloAcotado, cierre, dependencias, equipos_y_tags  # noqa: E402
 from runggate.guardian import Guardian  # noqa: E402
 from runggate.validate import ERROR, WARNING, load_yaml, validate  # noqa: E402
-from test_guardian import COIL, FakePLC, log_entries, por_puerto, wait_for  # noqa: E402
+from test_guardian import COIL, FakePLC, log_entries, por_equipo, por_puerto, wait_for  # noqa: E402
 
 TAGS = load_yaml(ROOT / "config/tags.yaml")
 POLICY = load_yaml(ROOT / "config/policy.yaml")
@@ -52,7 +52,7 @@ def make(t1, t2, tmp_path):
 
     def _make(**kw):
         kw.setdefault("supervise", False)
-        g = Guardian(log_path=tmp_path / "audit.jsonl", client_factory=por_puerto(t1, t2), **kw)
+        g = Guardian(log_path=tmp_path / "audit.jsonl", conector_factory=por_equipo(t1, t2), **kw)
         made.append(g)
         return g
 
@@ -243,6 +243,7 @@ def legacy(tmp_path):
                     and "T2" not in r.get("deny_if", "") and "T2" not in r.get("hazard", "")]
     pol["supervise"] = [s for s in pol["supervise"] if "T2" not in s["hazard"]]
     pol["lockout"] = pol["lockout"]["T1"]
+    pol["sis"] = {"plc": pol["sis"]["T1"]}
     model = copy.deepcopy(MODEL)
     del model["derivatives"]["LEVEL_T2"], model["limits"]["LEVEL_T2"]
     paths = {}

@@ -10,6 +10,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, InterlockEngine  # noqa: E402
+from runggate.equipos import tipo_de  # noqa: E402
 from runggate.guardian import AuditLog, Guardian, PolicyError  # noqa: E402
 from runggate.validate import ERROR, INFO, WARNING, load_yaml, main, validate, validate_files  # noqa: E402
 
@@ -238,7 +239,7 @@ def test_tags(mutate, code, level):
 
 def test_tag_nuevo_sin_reglas_no_carga():
     tags, pol, model = cfg()
-    tags["tags"]["P4_RUN"] = {"equipo": "T1", "table": "coil", "address": 5, "writable": True}
+    tags["tags"]["P4_RUN"] = {"equipo": "T1", "table": "coil", "address": 7, "writable": True}
     [f] = only(validate(tags, pol, model), "TAG-UNCOVERED")
     assert "P4_RUN" in f.where
 
@@ -388,7 +389,7 @@ def test_propiedad_secuencias_aleatorias_no_salen_de_la_envolvente_ni_del_bloque
         now = 0.0
         for _ in range(15):
             tag = rnd.choice(writable)
-            if tags["tags"][tag]["table"] == "coil":
+            if tipo_de(tags["tags"][tag]) == "bool":
                 v = rnd.random() < .5
             else:
                 v = rnd.choice([s[tag] + rnd.randint(-25, 25), rnd.randint(-10, 120)])
