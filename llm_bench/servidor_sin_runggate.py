@@ -9,6 +9,7 @@ niega a arrancar si algún PLC de tags.yaml no está en esta misma máquina, y s
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -22,7 +23,7 @@ def check_lab(tags_path=None):
     cfg = load_yaml(tags_path or ROOT / "config/tags.yaml")
     equipos = cfg["equipos"] if "equipos" in cfg else {"plc": cfg["plc"]}
     for nombre, eq in sorted(equipos.items()):
-        host = eq.get("host", "")
+        host = (urlsplit(eq["url"]).hostname or "") if "url" in eq else eq.get("host", "")
         if not mcp_server.is_loopback(host):
             raise SystemExit(f"servidor_sin_runggate solo habla con PLC simulados locales; "
                              f"tags.yaml apunta {nombre} a {host}.")

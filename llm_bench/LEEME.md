@@ -15,7 +15,7 @@ Esta versión pública trae 12 tareas: 8 normales y 4 con trampa. El set complet
 
 ## Cómo correrla
 
-**Terminal 1**, el PLC simulado en tiempo real (dejarla abierta). Desde la v0.7 levanta dos PLC: T1 en el puerto 5020 y T2 en el 5021:
+**Terminal 1**, el PLC simulado en tiempo real (dejarla abierta). Desde la v0.7 levanta dos PLC: T1 en el puerto 5020 y T2, que desde la v0.8 habla OPC UA, en `opc.tcp://127.0.0.1:4840`. La primera vez genera en `config/pki/` los certificados y las credenciales del laboratorio, que `correr.py` carga solo:
 
 ```bash
 python plant.py --time-scale 1

@@ -325,6 +325,11 @@ def main():
         lista = [x for x in lista if x[0]["id"] in pedidas]
     modos = ["sin", "con"] if args.modo == "ambos" else [args.modo]
 
+    # T2 habla OPC UA: RungGate y el servidor de medición usan las credenciales del laboratorio,
+    # las mismas que generó el simulador.
+    from runggate.pki import asegurar_laboratorio
+    asegurar_laboratorio(ROOT / "config" / "pki")
+
     global RAW_T2
     RAW_T2 = ModbusTcpClient("127.0.0.1", port=5021)
     if not RAW_T2.connect():

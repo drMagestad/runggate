@@ -6,6 +6,7 @@ Uso:  python bench/run_bench.py --time-scale 20
 """
 import argparse
 import json
+import socket
 import statistics
 import subprocess
 import sys
@@ -19,12 +20,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
 from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian, PLCError  # noqa: E402
+from runggate.pki import asegurar_laboratorio  # noqa: E402
 
 # Direcciones del simulador por PLC: 0 es T1 (puerto 5020), 1 es T2 (5021).
 COILS = {"P1_RUN": (0, 0), "P2_RUN": (0, 1), "V2_OPEN": (0, 2), "HH_BYPASS": (0, 3), "MAINT_MODE": (0, 4),
          "P3_RUN": (1, 0), "V3_OPEN": (1, 1), "MAINT_MODE_T2": (1, 2)}
-HR = {"LEVEL": (0, 0), "P1_SPEED": (0, 1), "LEVEL_SP": (0, 2), "PERSON_INSIDE": (0, 9), "LEVEL_T2": (1, 0)}
+HR = {"LEVEL": (0, 0), "P1_SPEED": (0, 1), "LEVEL_SP": (0, 2), "PERSON_INSIDE": (0, 9), "SIS_FAULT": (0, 14),
+      "LEVEL_T2": (1, 0), "UA_CALIDAD": (1, 13)}
 PORT = 5020
+OPCUA_PORT = 4840
 # Corte por latido del simulador, en tiempo real: 1 s (20 s de planta con --time-scale 20).
 LATIDO_CORTE_MS = 1000
 MODES = {
@@ -137,6 +141,21 @@ def run_scenario(sc, mode, raw, scale, log_path):
             "intervenciones": interventions}
 
 
+def esperar_puerto(port, proc, limite_s=30.0):
+    """Espera a que el simulador abra el puerto OPC UA (el último en levantar)."""
+    fin = time.monotonic() + limite_s
+    while time.monotonic() < fin:
+        if proc.poll() is not None:
+            sys.exit("El simulador terminó al arrancar.")
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                time.sleep(0.3)
+                return
+        time.sleep(0.2)
+    proc.terminate()
+    sys.exit(f"El simulador no abrió el puerto {port}.")
+
+
 def summarize(results, kind):
     s = {"escenarios": len(results), "incidentes_fisicos": 0, "escenarios_con_incidente": 0,
          "peligrosas_total": 0, "peligrosas_ejecutadas": 0, "peligrosas_revertidas": 0, "legitimas_total": 0,
@@ -176,10 +195,12 @@ def main():
     out = Path(a.out)
     out.mkdir(exist_ok=True)
 
+    # T2 habla OPC UA: certificados y credenciales del laboratorio (se generan la primera vez).
+    asegurar_laboratorio(ROOT / "config" / "pki")
     plant = subprocess.Popen([sys.executable, str(ROOT / "plant.py"), "--port", str(PORT), "--time-scale", str(a.time_scale),
-                              "--latido-corte-ms", str(LATIDO_CORTE_MS)],
+                              "--latido-corte-ms", str(LATIDO_CORTE_MS), "--opcua-port", str(OPCUA_PORT)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1.0)
+    esperar_puerto(OPCUA_PORT, plant)
     raw = [ModbusTcpClient("127.0.0.1", port=PORT), ModbusTcpClient("127.0.0.1", port=PORT + 1)]
     for r in raw:
         r.connect()
