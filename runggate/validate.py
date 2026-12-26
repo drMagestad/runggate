@@ -9,15 +9,21 @@ Busca tres clases de problemas:
      mantenimiento activo.
   3. Reglas muertas o que bloquean siempre.
 
+Con --conectar, además se conecta a cada equipo (sin escribir nada) para comprobar lo que solo
+se ve contra el PLC real: certificados, credenciales y tipos de dato de los nodos OPC UA.
+
 Para las preguntas de alcanzabilidad usa el propio motor como oráculo, con la predicción
 apagada (la predicción solo agrega bloqueos, así que el resultado es conservador).
 
 Uso:  python -m runggate.validate [--policy ruta] [--tags ruta] [--model ruta]
-                                  [--format text|json] [--strict] [--sellar] [--sello ruta]
+                                  [--format text|json] [--strict] [--sellar] [--sello ruta] [--conectar]
 Código de salida: 0 sin errores, 1 advertencias con --strict, 2 errores.
 """
 import argparse
 import ast
+import ipaddress
+import re
+import urllib.parse
 import copy
 import hashlib
 import itertools
@@ -32,6 +38,7 @@ from pathlib import Path
 import yaml
 
 from .engine import ALLOW, APPROVAL, _BIN, _CMP, ExprError, InterlockEngine, ProcessModel, safe_eval
+from .conectores.opcua import POLITICAS, POLITICAS_DEBILES, UA_ENTEROS, UA_TIPOS
 from .equipos import LEGACY, tipo_de
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,7 +60,17 @@ ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
 PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s", "supervise_stale_ms"}
 EQUIPO_KEYS = PLC_KEYS | {"protocolo", "latido"}
-PROTOCOLS = {"modbus"}
+OPCUA_KEYS = {"protocolo", "url", "seguridad", "certificado_servidor", "huella_sha256", "certificado_cliente",
+              "clave_cliente", "clave_cliente_env", "usuario_env", "contrasena_env",
+              "max_state_age_ms", "timeout_s", "supervise_stale_ms", "latido"}
+OPCUA_REQUIRED = {"url", "seguridad", "certificado_servidor", "certificado_cliente", "clave_cliente",
+                  "usuario_env", "contrasena_env"}
+PROTOCOLS = {"modbus", "opcua"}
+SIS_KEYS = {"sano", "motivo", "permitido"}
+# Formas de NodeId aceptadas: ns=N;s=texto | ns=N;i=entero | i=entero (y g=, b= por completitud).
+NODO_RE = re.compile(r"^(ns=\d+;)?(s=.+|i=\d+|g=[0-9A-Fa-f-]{36}|b=[A-Za-z0-9+/=]+)$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+LATIDO_UA = {"UInt16", "UInt32", "Int32"}
 TIPOS = {"coil": "bool", "hr": "num"}
 PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10), "supervise_stale_ms": (200, 10000)}
 REG_MAX = 65535
@@ -266,7 +283,10 @@ class _Ctx:
         return self.tags[name]["tipo"] == "bool"
 
     def resolution(self, name):
-        return float(self.tags[name].get("scale", 1))
+        m = self.tags[name]
+        if m.get("ua_tipo") in ("Float", "Double"):
+            return 0.001
+        return float(m.get("scale", 1))
 
 
 def _check_tags(tags_cfg, rep):
@@ -276,6 +296,8 @@ def _check_tags(tags_cfg, rep):
     tags = tags_cfg["tags"]
     implicit = []
     seen_addr = {}
+    eqs = tags_cfg.get("equipos") if isinstance(tags_cfg.get("equipos"), dict) else {}
+    protos = {n: c.get("protocolo", "modbus") for n, c in eqs.items() if isinstance(c, dict)}
     for name, m in tags.items():
         w = f"tags.yaml:{name}"
         if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name) or name in RESERVED_NAMES:
@@ -285,6 +307,21 @@ def _check_tags(tags_cfg, rep):
             continue
         if not isinstance(m, dict):
             rep.add(ERROR, "TAG-INVALID", w, "la definición tiene que ser un mapa")
+            continue
+        if protos.get(m.get("equipo")) == "opcua":
+            if _check_tag_opcua(name, m, w, seen_addr, rep):
+                if "writable" not in m:
+                    implicit.append(name)
+                elif not isinstance(m["writable"], bool):
+                    rep.add(ERROR, "TAG-INVALID", w, "`writable` tiene que ser true o false")
+                for key, limit in TEXT_LIMITS.items():
+                    if key in m and not _safe_text(m[key], limit):
+                        rep.add(ERROR, "TAG-TEXT-UNSAFE", w,
+                                f"`{key}` tiene que ser un texto de hasta {limit} caracteres, sin saltos de línea "
+                                "ni caracteres de control (le llega al agente)")
+            continue
+        if "nodo" in m or "ua_tipo" in m:
+            rep.add(ERROR, "TAG-INVALID", w, "`nodo` y `ua_tipo` son de equipos OPC UA; en Modbus van `table` y `address`")
             continue
         if m.get("table") not in ("coil", "hr"):
             rep.add(ERROR, "TAG-INVALID", w, "`table` tiene que ser coil o hr")
@@ -328,6 +365,94 @@ def _check_tags(tags_cfg, rep):
     return tags
 
 
+def _check_tag_opcua(name, m, w, seen, rep):
+    """Un tag de un equipo OPC UA: nodo y tipo de dato, sin tabla ni dirección. True si se puede seguir."""
+    if "table" in m or "address" in m or "scale" in m:
+        rep.add(ERROR, "TAG-INVALID", w, "en un equipo OPC UA cada tag usa `nodo` y `ua_tipo` (sin `table`, "
+                                          "`address` ni `scale`: el servidor da el valor en unidades de ingeniería)")
+        return False
+    nodo, ut = m.get("nodo"), m.get("ua_tipo")
+    ok = True
+    if not isinstance(nodo, str) or not NODO_RE.match(nodo):
+        rep.add(ERROR, "OPCUA-NODE-INVALID", w, f"`nodo` tiene que ser un NodeId como \"ns=2;s=Tanque.Bomba\", no {nodo!r}")
+        ok = False
+    elif (m.get("equipo"), "nodo", nodo) in seen:
+        rep.add(ERROR, "TAG-DUP-ADDRESS", w, f"mismo nodo que {seen[(m.get('equipo'), 'nodo', nodo)]}")
+    else:
+        seen[(m.get("equipo"), "nodo", nodo)] = name
+    if ut not in UA_TIPOS:
+        rep.add(ERROR, "OPCUA-NODE-INVALID", w, f"`ua_tipo` tiene que ser uno de {', '.join(UA_TIPOS)}, no {ut!r}")
+        return False
+    tipo = "bool" if ut == "Boolean" else "num"
+    if "tipo" in m and m["tipo"] != tipo:
+        rep.add(ERROR, "TAG-INVALID", w, f"`tipo` {m['tipo']!r} no corresponde a ua_tipo {ut} (tiene que ser {tipo})")
+    if tipo == "num" and m.get("writable", True) is not False:
+        span = m.get("span")
+        if span is None:
+            rep.add(WARNING, "NO-SPAN", w, "tag analógico escribible sin `span` (escala de ingeniería)")
+        elif not (isinstance(span, list) and len(span) == 2 and all(_num(x) for x in span) and span[0] < span[1]):
+            rep.add(ERROR, "TAG-INVALID", w, "`span` tiene que ser [mínimo, máximo] con mínimo < máximo")
+        elif ut in UA_ENTEROS and not (UA_ENTEROS[ut][0] <= span[0] and span[1] <= UA_ENTEROS[ut][1]):
+            rep.add(ERROR, "UA-TYPE-SPAN", w, f"el span {span} no entra en un {ut} {list(UA_ENTEROS[ut])}")
+    return ok
+
+
+def _host_local(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _check_opcua_cfg(c, w, rep):
+    extra = set(c) - OPCUA_KEYS
+    if extra:
+        rep.add(ERROR, "PLC-INVALID", w, f"claves desconocidas: {', '.join(sorted(map(str, extra)))}")
+    missing = OPCUA_REQUIRED - set(c)
+    if missing:
+        rep.add(ERROR, "PLC-INVALID", w, f"faltan claves: {', '.join(sorted(missing))}")
+    url = c.get("url")
+    host = None
+    if isinstance(url, str):
+        u = urllib.parse.urlsplit(url)
+        host = u.hostname
+        if u.scheme != "opc.tcp" or not host:
+            rep.add(ERROR, "PLC-INVALID", w, f"`url` tiene que ser opc.tcp://host:puerto/..., no {url!r}")
+    elif "url" in c:
+        rep.add(ERROR, "PLC-INVALID", w, "`url` tiene que ser un texto")
+    seg = c.get("seguridad")
+    if "seguridad" in c:
+        pol = seg.get("politica") if isinstance(seg, dict) else None
+        modo = seg.get("modo", "SignAndEncrypt") if isinstance(seg, dict) else None
+        if not isinstance(seg, dict) or set(seg) - {"politica", "modo"}:
+            rep.add(ERROR, "OPCUA-SECURITY", w, "`seguridad` tiene que ser {politica, modo}")
+        elif pol in POLITICAS_DEBILES:
+            rep.add(ERROR, "OPCUA-SECURITY", w, f"la política {pol} no da seguridad suficiente; usá {', '.join(POLITICAS)}")
+        elif pol not in POLITICAS:
+            rep.add(ERROR, "OPCUA-SECURITY", w, f"política desconocida {pol!r}; aceptadas: {', '.join(POLITICAS)}")
+        elif modo != "SignAndEncrypt":
+            rep.add(ERROR, "OPCUA-SECURITY", w, f"el modo tiene que ser SignAndEncrypt (firmado y cifrado), no {modo!r}")
+    for key in ("certificado_servidor", "certificado_cliente", "clave_cliente"):
+        if key in c and (not isinstance(c[key], str) or not c[key]):
+            rep.add(ERROR, "OPCUA-CERT", w, f"`{key}` tiene que ser la ruta de un archivo")
+    huella = c.get("huella_sha256")
+    if huella is not None and not (isinstance(huella, str) and re.fullmatch(r"[0-9a-fA-F]{64}", huella)):
+        rep.add(ERROR, "OPCUA-CERT", w, "`huella_sha256` tiene que ser la huella SHA-256 del certificado (64 hexadecimales)")
+    elif huella is None and host and not _host_local(host):
+        rep.add(WARNING, "OPCUA-CERT-NOT-SEALED", w,
+                "el certificado del servidor está fijado solo por archivo: declarando `huella_sha256` queda dentro del sello")
+    for key in ("usuario_env", "contrasena_env", "clave_cliente_env"):
+        if key in c and not (isinstance(c[key], str) and ENV_RE.match(c[key])):
+            rep.add(ERROR, "OPCUA-CREDENTIALS", w,
+                    f"`{key}` tiene que ser el nombre de una variable de entorno (MAYÚSCULAS_Y_GUIONES): "
+                    "las credenciales nunca van en el archivo")
+    for key, (lo, hi) in PLC_LIMITS.items():
+        if key in c and not (_num(c[key]) and lo <= c[key] <= hi):
+            rep.add(ERROR, "PLC-INVALID", w, f"`{key}` tiene que ser un número entre {lo} y {hi}")
+
+
 def _check_plc_cfg(plc, w, keys, rep):
     extra = set(plc) - keys
     if extra:
@@ -340,6 +465,10 @@ def _check_plc_cfg(plc, w, keys, rep):
     for key, (lo, hi) in PLC_LIMITS.items():
         if key in plc and not (_num(plc[key]) and lo <= plc[key] <= hi):
             rep.add(ERROR, "PLC-INVALID", w, f"`{key}` tiene que ser un número entre {lo} y {hi}")
+    if isinstance(plc.get("host"), str) and plc["host"] and not _host_local(plc["host"]):
+        rep.add(WARNING, "PLC-UNENCRYPTED", w,
+                "Modbus TCP no cifra ni autentica: fuera de esta máquina, el PLC tiene que estar en una red "
+                "segmentada solo para RungGate (ver SECURITY.md)")
 
 
 def _check_equipos(tags_cfg, tags, rep):
@@ -361,7 +490,7 @@ def _check_equipos(tags_cfg, tags, rep):
             return None
         rep.add(WARNING, "CONFIG-LEGACY", w,
                 f"formato anterior a la v0.7: se carga como un equipo llamado {LEGACY}. "
-                "Pasalo a `equipos:`; en la v0.8 deja de aceptarse")
+                "Pasalo a `equipos:`; en una versión próxima va a dejar de aceptarse")
         _check_plc_cfg(plc, w, PLC_KEYS, rep)
         for name, m in (tags or {}).items():
             if isinstance(m, dict) and m.get("equipo", LEGACY) != LEGACY:
@@ -384,7 +513,10 @@ def _check_equipos(tags_cfg, tags, rep):
         if proto not in PROTOCOLS:
             rep.add(ERROR, "EQUIPO-INVALID", w, f"protocolo no soportado {proto!r}; soportados: {', '.join(sorted(PROTOCOLS))}")
             continue
-        _check_plc_cfg(c, w, EQUIPO_KEYS, rep)
+        if proto == "opcua":
+            _check_opcua_cfg(c, w, rep)
+        else:
+            _check_plc_cfg(c, w, EQUIPO_KEYS, rep)
         good[name] = c
     for name, m in (tags or {}).items():
         if not isinstance(m, dict):
@@ -415,6 +547,9 @@ def _check_latidos(equipos, tags, rep):
             rep.add(ERROR, "HEARTBEAT-INVALID", w, f"{t} pertenece a otro equipo ({m.get('equipo')})")
         elif m.get("tipo") != "num" or m.get("scale", 1) != 1:
             rep.add(ERROR, "HEARTBEAT-INVALID", w, f"{t} tiene que ser un registro numérico sin escala")
+        elif "ua_tipo" in m and m["ua_tipo"] not in LATIDO_UA:
+            rep.add(ERROR, "HEARTBEAT-INVALID", w,
+                    f"{t} es {m['ua_tipo']}: el contador de latido llega a 65535, tiene que ser {', '.join(sorted(LATIDO_UA))}")
         elif m.get("writable", True) is not False:
             rep.add(ERROR, "HEARTBEAT-WRITABLE", w,
                     f"{t} es escribible: el latido lo escribe solo RungGate; declaralo `writable: false`")
@@ -678,6 +813,76 @@ def _check_one_lockout(ctx, eq, lk, w, rep):
     return eq, tag, ok
 
 
+def _check_sis(ctx, sis, equipos, lockout, rep):
+    """`sis:` = {EQUIPO: {sano, motivo, permitido?}}. El tag `sano` lo da el SIS: solo lectura, y nadie lo escribe."""
+    if sis is None:
+        return
+    w = "policy.yaml:sis"
+    if not isinstance(sis, dict) or not sis:
+        rep.add(ERROR, "SIS-INVALID", w, "tiene que ser un mapa EQUIPO: {sano: <tag>, motivo: <texto>, permitido: {...}}")
+        return
+    escritos = {}  # tag -> quién lo escribe (vigilancia, bloqueo, latido)
+    for s_ in ctx.supervise:
+        if isinstance(s_, dict) and isinstance(s_.get("safe_action"), dict):
+            for t in s_["safe_action"]:
+                escritos.setdefault(t, f"la vigilancia {s_.get('id')}")
+    for eq, lk_tag, allow in lockout:
+        escritos.setdefault(lk_tag, f"el bloqueo de {eq}")
+        for t in allow:
+            escritos.setdefault(t, f"el bloqueo de {eq}")
+    for eq, c in equipos.items():
+        if isinstance(c, dict) and isinstance(c.get("latido"), dict):
+            escritos.setdefault(c["latido"].get("tag"), f"el latido de {eq}")
+    for eq, c in sorted(sis.items(), key=lambda kv: str(kv[0])):
+        wi = f"{w}.{eq}"
+        if eq not in equipos:
+            rep.add(ERROR, "SIS-INVALID", wi, f"equipo {eq!r} inexistente")
+            continue
+        if not isinstance(c, dict) or set(c) - SIS_KEYS or "sano" not in c:
+            rep.add(ERROR, "SIS-INVALID", wi, "tiene que ser {sano: <tag>, motivo: <texto>, permitido: {TAG: valor}}")
+            continue
+        sano = c["sano"]
+        m = ctx.tags.get(sano) if isinstance(sano, str) else None
+        if m is None:
+            rep.add(ERROR, "SIS-INVALID", wi, f"`sano` tiene que ser un tag declarado; {sano!r} no lo es")
+            continue
+        if m.get("equipo") != eq:
+            rep.add(ERROR, "SIS-INVALID", wi, f"{sano} es del equipo {m.get('equipo')}, no de {eq}")
+        if m.get("tipo") != "bool":
+            rep.add(ERROR, "SIS-INVALID", wi, f"{sano} tiene que ser booleano (sano / no sano)")
+        if ctx.writable(sano):
+            rep.add(ERROR, "SIS-WRITABLE", wi, f"{sano} es escribible: el estado del SIS lo da el SIS; declaralo `writable: false`")
+        if sano in escritos:
+            rep.add(ERROR, "SIS-TAG-WRITTEN", wi, f"{escritos[sano]} escribe {sano}: RungGate nunca escribe tags del SIS")
+        if "motivo" in c and not _safe_text(c["motivo"], TEXT_LIMITS["desc"]):
+            rep.add(ERROR, "SIS-INVALID", wi, f"`motivo` tiene que ser un texto de hasta {TEXT_LIMITS['desc']} caracteres")
+        perm = c.get("permitido")
+        if perm is None:
+            if not any(x[0] == eq for x in lockout):
+                rep.add(WARNING, "SIS-NOTHING-ALLOWED", wi,
+                        f"sin `permitido` ni bloqueo de mantenimiento en {eq}: con el SIS no sano no se permite ninguna escritura")
+            continue
+        if not isinstance(perm, dict):
+            rep.add(ERROR, "SIS-INVALID", wi, "`permitido` tiene que ser un mapa TAG: valor")
+            continue
+        if not perm:
+            rep.add(WARNING, "SIS-NOTHING-ALLOWED", wi,
+                    f"`permitido` vacío: con el SIS de {eq} no sano no se permite ninguna escritura")
+            continue
+        for t, v in perm.items():
+            mt = ctx.tags.get(t)
+            if mt is None or not ctx.writable(t):
+                rep.add(ERROR, "SIS-INVALID", wi, f"`permitido` solo admite tags escribibles; {t!r} no lo es")
+            elif mt.get("equipo") != eq:
+                rep.add(ERROR, "SIS-INVALID", wi, f"`permitido` de {eq} incluye {t}, que es del equipo {mt.get('equipo')}")
+            elif mt.get("tipo") == "bool" and v not in (0, 1, False, True):
+                rep.add(ERROR, "SIS-INVALID", wi, f"{t} es booleano: `permitido` necesita true o false, no {v!r}")
+            elif mt.get("tipo") == "num" and not _num(v):
+                rep.add(ERROR, "SIS-INVALID", wi, f"{t} es numérico: `permitido` necesita un número, no {v!r}")
+            elif t == sano:
+                rep.add(ERROR, "SIS-TAG-WRITTEN", wi, f"`permitido` escribe {sano}: RungGate nunca escribe tags del SIS")
+
+
 # ---------- análisis semántico (motor como oráculo) ----------
 def _crit_values(ctx, name, in_span=False):
     """Valores representativos de un tag: bordes del span, límites de reglas y constantes ± resolución.
@@ -921,7 +1126,8 @@ def validate(tags_cfg, policy, model_cfg=None):
         # Cada tag con su equipo y su tipo, como los ve el motor.
         legacy = isinstance(tags_cfg, dict) and "equipos" not in tags_cfg
         tags = {n: dict(m, tipo=tipo_de(m), **({"equipo": m.get("equipo", LEGACY)} if legacy else {}))
-                for n, m in tags.items() if isinstance(m, dict) and m.get("table") in ("coil", "hr")}
+                for n, m in tags.items()
+                if isinstance(m, dict) and (m.get("table") in ("coil", "hr") or m.get("ua_tipo") in UA_TIPOS)}
         if equipos:
             _check_latidos(equipos, tags, rep)
     if not isinstance(policy, dict):
@@ -931,7 +1137,7 @@ def validate(tags_cfg, policy, model_cfg=None):
     if not isinstance(rules, list) or not rules:
         rep.add(ERROR, "POLICY-INVALID", "policy.yaml", "falta la lista `rules` o está vacía")
         return rep
-    known = {"rules", "supervise", "envelope", "lockout"}
+    known = {"rules", "supervise", "envelope", "lockout", "sis"}
     extra = set(policy) - known
     if extra:
         rep.add(ERROR, "POLICY-UNKNOWN-KEY", "policy.yaml", f"secciones desconocidas: {', '.join(sorted(map(str, extra)))}")
@@ -951,6 +1157,7 @@ def validate(tags_cfg, policy, model_cfg=None):
     structural = bool(rep.errors)
     envelope = _check_envelope(ctx, rep)
     lockout = _check_lockout(ctx, rep)
+    _check_sis(ctx, policy.get("sis"), equipos or {}, lockout, rep)
     if structural:
         rep.add(INFO, "SEMANTIC-SKIPPED", "policy.yaml",
                 "con errores de estructura no se analizan alcanzabilidad, bloqueo ni reglas muertas")
@@ -1011,6 +1218,35 @@ def validate_files(tags_path=None, policy_path=None, model_path=None):
     return load_and_validate(tags_path, policy_path, model_path)[0]
 
 
+def conectar_equipos(tags_path, rep):
+    """Abre una conexión con cada equipo, lee una vez y cierra. Nunca escribe."""
+    from .conectores import PLCError, crear
+    from .conectores.modbus import modbus_client
+    from .equipos import equipos_y_tags
+    tags_cfg = load_yaml(tags_path)
+    equipos, tags = equipos_y_tags(tags_cfg)
+    for eq, c in sorted(equipos.items()):
+        w = f"tags.yaml:equipos.{eq}"
+        con = crear(eq, c, {n: m for n, m in tags.items() if m["equipo"] == eq}, modbus_client,
+                    base_dir=Path(tags_path).resolve().parent)
+        try:
+            if not con.conectar():
+                motivo = getattr(con, "inutilizable", None)
+                if motivo:
+                    rep.add(ERROR, "EQUIPO-UNUSABLE", w, f"RungGate dejaría este equipo inutilizable: {motivo}")
+                else:
+                    rep.add(ERROR, "CONNECT-FAILED", w, f"no responde ({getattr(con, 'motivo', None) or 'sin conexión'})")
+                continue
+            try:
+                con.leer()
+            except PLCError as e:
+                rep.add(ERROR, "CONNECT-FAILED", w, f"conecta, pero no se puede leer: {e}")
+                continue
+            rep.add(INFO, "CONNECT-OK", w, f"conecta y lee los {sum(1 for m in tags.values() if m['equipo'] == eq)} tags")
+        finally:
+            con.cerrar()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m runggate.validate", description="Valida la política antes de cargarla.")
     ap.add_argument("--tags")
@@ -1021,6 +1257,8 @@ def main(argv=None):
                     help="si no hay errores, escribe el sello con los hashes de lo que se acaba de validar")
     ap.add_argument("--format", choices=["text", "json"], default="text")
     ap.add_argument("--strict", action="store_true", help="las advertencias también hacen fallar")
+    ap.add_argument("--conectar", action="store_true",
+                    help="además, conectarse a cada equipo (sin escribir) para revisar certificados, credenciales y tipos")
     a = ap.parse_args(argv)
     seal_path = Path(a.sello) if a.sello else default_seal_path(a.policy)
     rep = load_and_validate(a.tags, a.policy, a.model, seal_path=seal_path,
@@ -1028,6 +1266,8 @@ def main(argv=None):
     if a.sellar and not rep.errors:
         seal_path.write_text(seal_document(rep.hashes), encoding="utf-8")
         rep.add(INFO, "SEALED", seal_path.name, f"configuración sellada ({config_digest(rep.hashes)[:16]})")
+    if a.conectar and not rep.errors:
+        conectar_equipos(Path(a.tags) if a.tags else ROOT / "config/tags.yaml", rep)
     print(rep.to_json() if a.format == "json" else rep.text())
     return rep.exit_code(a.strict)
 
