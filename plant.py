@@ -459,6 +459,35 @@ class ServidorOpcUa:
             self.ultimo[tag] = v
 
 
+class Reloj:
+    """Cuántos pasos de física corresponden al tiempo real que pasó desde la última vuelta.
+
+    El bucle duerme dt entre vueltas, pero cada vuelta también tarda (Modbus, OPC UA, la propia
+    física). Si se diera un paso por vuelta, en una máquina lenta el tiempo simulado iría por
+    detrás del real y una espera de 20 s del agente valdría, por ejemplo, 16 s de planta. Así
+    se dan los pasos que hagan falta, siempre de tamaño dt, para seguir al reloj real. Si el
+    proceso se quedó trabado mucho tiempo, se descarta el atraso en vez de saltar de golpe.
+    """
+
+    MAX_PASOS = 20
+
+    def __init__(self, dt, clock=time.monotonic):
+        self.dt = dt
+        self.clock = clock
+        self.ultimo = clock()
+        self.pendiente = 0.0
+
+    def pasos(self):
+        ahora = self.clock()
+        self.pendiente += ahora - self.ultimo
+        self.ultimo = ahora
+        n = int((self.pendiente + 1e-9) / self.dt)
+        self.pendiente -= n * self.dt
+        if n > self.MAX_PASOS:
+            n, self.pendiente = self.MAX_PASOS, 0.0
+        return n
+
+
 async def main(host, port, time_scale, latido_corte_ms=DEFAULT_LATIDO_CORTE_MS, dt=0.05,
                opcua_port=4840, pki=ROOT / "config" / "pki"):
     sys.path.insert(0, str(ROOT))
@@ -473,9 +502,11 @@ async def main(host, port, time_scale, latido_corte_ms=DEFAULT_LATIDO_CORTE_MS, 
           f"(time-scale x{time_scale}, corte por latido {latido_corte_ms} ms)", flush=True)
     try:
         async with server1, server2:
+            reloj = Reloj(dt)
             while True:
                 await ua_srv.sincronizar_entrada()
-                plant.step(dt * time_scale)
+                for _ in range(reloj.pasos()):
+                    plant.step(dt * time_scale)
                 await ua_srv.publicar()
                 await asyncio.sleep(dt)
     finally:

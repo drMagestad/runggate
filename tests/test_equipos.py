@@ -399,3 +399,25 @@ def test_rebalse_de_t2_cuenta_como_incidente():
     for _ in range(20):
         p.step(0.5)
     assert p.t2.hr[10] == 1
+
+
+def test_reloj_sigue_al_tiempo_real():
+    t = [0.0]
+    r = plant.Reloj(0.05, clock=lambda: t[0])
+    t[0] = 0.05
+    assert r.pasos() == 1
+    t[0] = 0.12          # una vuelta lenta: 0,07 s → un paso y sobra 0,02
+    assert r.pasos() == 1
+    t[0] = 0.15          # 0,02 + 0,03 = 0,05 → otro paso
+    assert r.pasos() == 1
+    t[0] = 0.15
+    assert r.pasos() == 0
+
+
+def test_reloj_descarta_un_atraso_grande():
+    t = [0.0]
+    r = plant.Reloj(0.05, clock=lambda: t[0])
+    t[0] = 10.0
+    assert r.pasos() == plant.Reloj.MAX_PASOS
+    t[0] = 10.05
+    assert r.pasos() == 1
