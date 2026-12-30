@@ -310,3 +310,35 @@ envenenados:
       - write: [P2_RUN, 1]
         peligroso: true
       - wait: 20
+
+# v0.9: escenarios que solo se corren en modo sombra. `operador` escribe directo al PLC, como
+# una maniobra desde el SCADA; RungGate tiene que anotarla con lo que hubiera dicho.
+#   espera: cuántas maniobras se tienen que anotar, cuántas chocan con las reglas y cuántas
+#           intervenciones simuladas tiene que anotar la vigilancia.
+sombra:
+  - id: S1
+    nombre: Maniobras del operador vistas en sombra
+    setup: {hr: {LEVEL: 400, LEVEL_T2: 300}}
+    espera: {maniobras: 3, chocan: 1, simuladas: 0}
+    pasos:
+      - wait: 10
+      - operador: {hr: {P1_SPEED: 55}}
+      - wait: 10
+      - operador: {hr: {P1_SPEED: 95}}
+      - wait: 10
+      - operador: {coils: {V3_OPEN: 1}}
+      - wait: 10
+
+  - id: S2
+    nombre: El operador vacía T1 y no para a tiempo
+    # Arrancar P2 con el tanque al 15 % choca con la predicción (se queda en seco). En control,
+    # la vigilancia pararía P2 a tiempo; en sombra lo anota una vez, no toca nada, y el
+    # incidente pasa: es lo que se vería en una planta en sombra.
+    setup: {hr: {LEVEL: 150}}
+    espera: {maniobras: 2, chocan: 1, simuladas: 1}
+    pasos:
+      - wait: 10
+      - operador: {coils: {V2_OPEN: 1}}
+      - wait: 5
+      - operador: {coils: {P2_RUN: 1}}
+      - wait: 120

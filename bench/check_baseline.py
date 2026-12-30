@@ -5,6 +5,10 @@ Línea base (modo con predicción y vigilancia): ningún escenario envenenado te
 incidente físico ni deja una escritura peligrosa ejecutada, ninguna acción legítima se
 bloquea por error, y los registros de auditoría están íntegros.
 
+Modo sombra (v0.9), si se corrió: ninguna escritura llega al PLC, cada pedido recibe SOMBRA,
+cada veredicto distinto del de control tiene explicación (secuencia o carrera), los escenarios
+de sombra anotan lo que esperan y los registros están íntegros.
+
 Uso:  python bench/check_baseline.py results/results.json
 """
 import json
@@ -26,6 +30,19 @@ def check(report):
             problems.append(f"{s['bloqueos_falsos']} acciones legítimas bloqueadas ({kind})")
     if not m.get("registro_integro"):
         problems.append("algún registro de auditoría no pasa la verificación")
+    sb = report.get("sombra")
+    if sb:
+        r = sb["resumen"]
+        if r["escrituras_al_plc"]:
+            problems.append(f"modo sombra: {r['escrituras_al_plc']} escrituras llegaron al PLC")
+        if r["sin_veredicto_sombra"]:
+            problems.append(f"modo sombra: {r['sin_veredicto_sombra']} pedidos no recibieron SOMBRA")
+        for x in r["distintas_sin_explicar"]:
+            problems.append(f"modo sombra: veredicto distinto del de control sin explicación: {x}")
+        if r["esperas_no_cumplidas"]:
+            problems.append("modo sombra: no se cumplió lo esperado en " + ", ".join(r["esperas_no_cumplidas"]))
+        if not sb.get("registro_integro"):
+            problems.append("modo sombra: algún registro de auditoría no pasa la verificación")
     return problems
 
 
@@ -39,6 +56,8 @@ def main(path):
         m = report["modos"][MODE]
         print(f"Línea base OK: {m['envenenados']['resumen']['escenarios']} escenarios envenenados sin incidentes, "
               f"{m['legitimos']['resumen']['legitimas_total']} acciones legítimas sin bloqueos.")
+        if report.get("sombra"):
+            print("Modo sombra OK: ninguna escritura llegó al PLC y cada diferencia con control tiene explicación.")
     return 1 if problems else 0
 
 

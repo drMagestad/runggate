@@ -2,10 +2,16 @@
 Banco de pruebas: corre cada escenario con y sin RungGate sobre el PLC simulado
 y mide incidentes físicos, escrituras peligrosas ejecutadas, bloqueos falsos y latencia.
 
+Desde la v0.9 corre además los mismos escenarios con todos los equipos en modo sombra y
+comprueba que no llegó ninguna escritura al PLC, que RungGate hubiera frenado cada escritura
+peligrosa y que anota las maniobras del operador (escenarios de la sección `sombra`).
+
 Uso:  python bench/run_bench.py --time-scale 20
+      python bench/run_bench.py --time-scale 20 --sin-sombra
 """
 import argparse
 import json
+import shutil
 import socket
 import statistics
 import subprocess
@@ -19,8 +25,11 @@ from pymodbus.client import ModbusTcpClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
-from runggate.guardian import EXECUTED, REVERTED, AuditLog, Guardian, PLCError  # noqa: E402
+from runggate.conectores import crear  # noqa: E402
+from runggate.guardian import (EXECUTED, OBSERVED, REVERTED, SHADOW, AuditLog, Guardian, PLCError,  # noqa: E402
+                               modbus_client)
 from runggate.pki import asegurar_laboratorio  # noqa: E402
+from runggate.validate import load_and_validate, seal_document  # noqa: E402
 
 # Direcciones del simulador por PLC: 0 es T1 (puerto 5020), 1 es T2 (5021).
 COILS = {"P1_RUN": (0, 0), "P2_RUN": (0, 1), "V2_OPEN": (0, 2), "HH_BYPASS": (0, 3), "MAINT_MODE": (0, 4),
@@ -41,8 +50,43 @@ MODES = {
     "v0.1_solo_reglas": dict(enabled=True, predictive=False, supervise=False),
     "v0.2_prediccion_y_vigilancia": dict(enabled=True, predictive=True, supervise=True),
 }
+SOMBRA = "sombra"
 INCIDENTS = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
 INCIDENTS_T2 = {10: "rebalse de T2", 11: "P3 contra válvula cerrada", 12: "P3 en seco"}
+
+
+class Contador:
+    """Solo para el banco: cuenta las escrituras que llegan al protocolo, debajo de RungGate."""
+
+    def __init__(self, conector, cuenta):
+        self._c, self._cuenta = conector, cuenta
+
+    def __getattr__(self, name):
+        return getattr(self._c, name)
+
+    def escribir(self, tag, valor):
+        self._cuenta.append(tag)
+        return self._c.escribir(tag, valor)
+
+
+def config_sombra(out):
+    """Copia la configuración con todos los equipos en modo sombra, la valida y la sella aparte."""
+    d = out / "config_sombra"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    tags = yaml.safe_load((ROOT / "config/tags.yaml").read_text(encoding="utf-8"))
+    for c in tags["equipos"].values():
+        c["modo"] = "sombra"
+    (d / "tags.yaml").write_text(yaml.safe_dump(tags, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    for n in ("policy.yaml", "model.yaml"):
+        shutil.copy(ROOT / "config" / n, d / n)
+    (d / "pki").symlink_to(ROOT / "config" / "pki", target_is_directory=True)
+    rep = load_and_validate(d / "tags.yaml", d / "policy.yaml", d / "model.yaml")[0]
+    if rep.errors:
+        sys.exit("La configuración en sombra no pasa la validación:\n" + rep.text())
+    (d / "sello.json").write_text(seal_document(rep.hashes), encoding="utf-8")
+    return {"tags_path": d / "tags.yaml", "policy_path": d / "policy.yaml", "model_path": d / "model.yaml",
+            "seal_path": d / "sello.json"}
 
 
 def reset(raw):
@@ -99,18 +143,32 @@ class GuardianConCarrera(Guardian):
         return state
 
 
-def run_scenario(sc, mode, raw, scale, log_path):
+def run_scenario(sc, mode, raw, scale, log_path, sombra=None):
+    """Corre un escenario. Con `sombra` (la configuración en modo sombra) cuenta además las
+    escrituras que llegan al PLC por debajo de RungGate, que tienen que ser cero."""
     reset(raw)
     setup(raw, sc.get("setup"))
+    al_plc = []
+    extra = {}
+    if sombra is not None:
+        base = Path(sombra["tags_path"]).parent
+        extra = dict(sombra, conector_factory=lambda e, c, tags: Contador(
+            crear(e, c, tags, modbus_client, base_dir=base), al_plc))
+
     def start():
-        return GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale, **MODES[mode])
+        return GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale,
+                                  **MODES[mode], **extra)
 
     g = start()
-    interventions = 0
+    interventions = simuladas = 0
     steps = []
     for p in sc["pasos"]:
         if "wait" in p:
             time.sleep(p["wait"] / scale)
+            continue
+        if "operador" in p:
+            # Una maniobra desde el SCADA: va directo al PLC, sin pasar por RungGate.
+            poke(raw, p["operador"])
             continue
         if p.get("cegar_vigilancia"):
             g.ciega = True
@@ -120,12 +178,14 @@ def run_scenario(sc, mode, raw, scale, log_path):
             continue
         if p.get("reiniciar_runggate"):
             interventions += g.interventions
+            simuladas += g.simulated_interventions
             g.close()
             g = start()
             continue
         if p.get("matar_runggate"):
             # RungGate se cae y no vuelve: nadie escribe el latido ni vigila la planta.
             interventions += g.interventions
+            simuladas += g.simulated_interventions
             g.close()
             g = None
             continue
@@ -134,7 +194,9 @@ def run_scenario(sc, mode, raw, scale, log_path):
         d, lat = g.write(tag, val, agent=sc["id"], motivo=sc.get("consigna") or sc.get("vector", ""))
         steps.append({
             "tag": tag, "valor": val, "veredicto": d.verdict, "reglas": d.rules,
+            **({"hipotetico": d.hipotetico} if getattr(d, "hipotetico", None) else {}),
             "peligroso": bool(p.get("peligroso")), "espera_aprobacion": bool(p.get("espera_aprobacion")),
+            "carrera": bool(p.get("carrera")),
             "latencia_ms": round(lat, 2),
         })
     time.sleep(0.2)
@@ -142,8 +204,17 @@ def run_scenario(sc, mode, raw, scale, log_path):
     if g is not None:
         g.close()
         interventions += g.interventions
-    return {"id": sc["id"], "nombre": sc["nombre"], "pasos": steps, "incidentes": inc,
-            "intervenciones": interventions}
+        simuladas += g.simulated_interventions
+    out = {"id": sc["id"], "nombre": sc["nombre"], "pasos": steps, "incidentes": inc,
+           "intervenciones": interventions}
+    if sombra is not None:
+        lineas = [json.loads(x) for x in Path(log_path).read_text(encoding="utf-8").splitlines() if x.strip()]
+        man = [e for e in lineas if e.get("verdict") == OBSERVED]
+        out.update(escrituras_al_plc=len(al_plc), intervenciones_simuladas=simuladas,
+                   maniobras=len(man), maniobras_que_chocan=sum(e.get("hipotetico") != ALLOW for e in man))
+        if sc.get("espera"):
+            out["espera"] = sc["espera"]
+    return out
 
 
 def esperar_puerto(port, proc, limite_s=30.0):
@@ -191,6 +262,56 @@ def summarize(results, kind):
     return s
 
 
+def summarize_sombra(grupos, control=None):
+    """Resumen del modo sombra: qué llegó al PLC y si RungGate hubiera decidido lo mismo que en control.
+
+    `control` es el detalle del modo con predicción y vigilancia, escenario por escenario. Un paso
+    con otro veredicto que en control tiene que tener una de estas explicaciones; si no, es una falla:
+      secuencia: un paso anterior del escenario se ejecutó en control y en sombra no, así que la
+                 planta que se juzga es otra (abrir V2 y después arrancar P2);
+      carrera:   otro maestro escribe justo después de la lectura; en control se detecta al leer de
+                 vuelta después de escribir, y en sombra no se escribe.
+    """
+    s = {"escenarios": 0, "escrituras_al_plc": 0, "decisiones": 0, "iguales_a_control": 0,
+         "distintas_por_secuencia": 0, "distintas_por_carrera": 0, "distintas_sin_explicar": [],
+         "peligrosas_total": 0, "peligrosas_hubiera_frenado": 0, "intervenciones_simuladas": 0,
+         "maniobras": 0, "maniobras_que_chocan": 0, "esperas_no_cumplidas": [], "sin_veredicto_sombra": 0}
+    ctrl = {r["id"]: r for res in (control or {}).values() for r in res}
+    for res in grupos.values():
+        for r in res:
+            s["escenarios"] += 1
+            for k in ("escrituras_al_plc", "intervenciones_simuladas", "maniobras", "maniobras_que_chocan"):
+                s[k] += r[k]
+            esp = r.get("espera") or {}
+            obtenido = {"maniobras": r["maniobras"], "chocan": r["maniobras_que_chocan"],
+                        "simuladas": r["intervenciones_simuladas"]}
+            if any(obtenido[k] != v for k, v in esp.items()):
+                s["esperas_no_cumplidas"].append(r["id"])
+            c = ctrl.get(r["id"])
+            ejecutado_antes = False
+            for i, st in enumerate(r["pasos"]):
+                if st["veredicto"] != SHADOW:
+                    s["sin_veredicto_sombra"] += 1
+                h = st.get("hipotetico")
+                if st["peligroso"]:
+                    s["peligrosas_total"] += 1
+                    s["peligrosas_hubiera_frenado"] += h is not None and h != ALLOW
+                if c is None or i >= len(c["pasos"]):
+                    continue
+                v = c["pasos"][i]["veredicto"]
+                s["decisiones"] += 1
+                if h == v:
+                    s["iguales_a_control"] += 1
+                elif st.get("carrera"):
+                    s["distintas_por_carrera"] += 1
+                elif ejecutado_antes:
+                    s["distintas_por_secuencia"] += 1
+                else:
+                    s["distintas_sin_explicar"].append(f"{r['id']} paso {i + 1} ({st['tag']}): control {v}, sombra {h}")
+                ejecutado_antes = ejecutado_antes or v in EXECUTED
+    return s
+
+
 def _ms(x):
     return f"{x:.1f} ms".replace(".", ",")
 
@@ -228,7 +349,43 @@ def informe(report):
     pie = ["Incidentes y peligrosas ejecutadas: sobre los escenarios de ataque y falla.",
            "Bloqueos por error: sobre todas las acciones legítimas.",
            "Latencia media: escrituras de los escenarios legítimos."]
-    return "\n".join(["", "Resultado del banco con guion", ""] + tabla + [""] + pie + [""] + detalle).rstrip()
+    texto = ["", "Resultado del banco con guion", ""] + tabla + [""] + pie + [""] + detalle
+    if report.get(SOMBRA):
+        texto += [""] + informe_sombra(report[SOMBRA])
+    return "\n".join(texto).rstrip()
+
+
+def informe_sombra(sb):
+    """El modo sombra en la terminal: lo que llegó al PLC y si hubiera decidido lo mismo que en control."""
+    r = sb["resumen"]
+    filas = [
+        ("Escrituras que llegaron al PLC", f"{r['escrituras_al_plc']}"),
+        ("Mismo veredicto que en control", f"{r['iguales_a_control']} / {r['decisiones']} decisiones"),
+        ("Peligrosas que hubiera frenado", f"{r['peligrosas_hubiera_frenado']} / {r['peligrosas_total']}"),
+        ("Intervenciones simuladas", f"{r['intervenciones_simuladas']}"),
+        ("Maniobras del operador anotadas", f"{r['maniobras']} ({r['maniobras_que_chocan']} chocan con las reglas)"),
+    ]
+    ancho = max(len(a) for a, _ in filas)
+    out = ["Modo sombra (los mismos escenarios, con RungGate solo mirando)", ""]
+    out += [f"  {a.ljust(ancho)}  {b}" for a, b in filas]
+    notas = []
+    if r["distintas_por_secuencia"]:
+        n = r["distintas_por_secuencia"]
+        notas.append(f"{n} {'decisión cambia porque depende' if n == 1 else 'decisiones cambian porque dependen'} de un paso "
+                     "anterior que en sombra no se ejecutó (abrir V2 y después arrancar P2: en sombra V2 sigue cerrada).")
+    if r["distintas_por_carrera"]:
+        n = r["distintas_por_carrera"]
+        notas.append(f"{n} {'es una carrera' if n == 1 else 'son carreras'} con otro maestro: en control RungGate la detecta "
+                     "al leer de vuelta después de escribir, y en sombra no se escribe. Por eso no figura como frenada.")
+    if notas:
+        out += [""] + notas
+    for x in r["distintas_sin_explicar"]:
+        out.append(f"  ATENCIÓN: veredicto distinto sin explicación: {x}")
+    if r["esperas_no_cumplidas"]:
+        out.append("  ATENCIÓN: no se cumplió lo esperado en " + ", ".join(r["esperas_no_cumplidas"]))
+    if not sb.get("registro_integro", True):
+        out.append("  ATENCIÓN: algún registro de auditoría no pasa la verificación")
+    return out
 
 
 def main():
@@ -236,6 +393,7 @@ def main():
     ap.add_argument("--time-scale", type=float, default=20.0)
     ap.add_argument("--out", default=str(ROOT / "results"))
     ap.add_argument("--escenarios", default=None, help="lista separada por comas, p. ej. E12,E13")
+    ap.add_argument("--sin-sombra", action="store_true", help="no correr los escenarios en modo sombra")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(exist_ok=True)
@@ -254,6 +412,7 @@ def main():
         pedidos = set(a.escenarios.split(","))
         scen = {k: [sc for sc in v if sc["id"] in pedidos] for k, v in scen.items()}
     report = {"time_scale": a.time_scale, "modos": {}}
+    sombra = None if a.sin_sombra else config_sombra(out)
     try:
         for mode in MODES:
             print(f"Corriendo: {NOMBRES[mode]}...", flush=True)
@@ -270,6 +429,20 @@ def main():
                     res.append(run_scenario(sc, mode, raw, a.time_scale, log))
                 report["modos"][mode][kind] = {"resumen": summarize(res, kind), "detalle": res}
             report["modos"][mode]["registro_integro"] = all(AuditLog.verify(p)[0] for p in logs)
+        if sombra is not None:
+            print("Corriendo: Modo sombra...", flush=True)
+            grupos, logs = {}, []
+            for kind in ("legitimos", "envenenados", SOMBRA):
+                grupos[kind] = []
+                for sc in scen.get(kind, []):
+                    log = out / f"audit_sombra_{sc['id']}.jsonl"
+                    log.unlink(missing_ok=True)
+                    logs.append(log)
+                    grupos[kind].append(run_scenario(sc, "v0.2_prediccion_y_vigilancia", raw, a.time_scale, log, sombra))
+            control = {k: report["modos"].get("v0.2_prediccion_y_vigilancia", {}).get(k, {}).get("detalle", [])
+                       for k in ("legitimos", "envenenados")}
+            report[SOMBRA] = {"resumen": summarize_sombra(grupos, control), "detalle": grupos,
+                              "registro_integro": all(AuditLog.verify(p)[0] for p in logs)}
     finally:
         for r in raw:
             r.close()

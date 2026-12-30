@@ -27,3 +27,48 @@ def test_tabla_y_detalle():
     assert "Reglas + predicción + vigilancia: ningún escenario con incidente" in texto
     assert "con bloqueos por error: L1" in texto
     assert "{" not in texto
+
+
+def _paso(tag, veredicto, hipotetico=None, peligroso=False, carrera=False):
+    p = {"tag": tag, "valor": 1, "veredicto": veredicto, "reglas": [], "peligroso": peligroso,
+         "espera_aprobacion": False, "carrera": carrera, "latencia_ms": 2.0}
+    if hipotetico:
+        p["hipotetico"] = hipotetico
+    return p
+
+
+def _sombra(id_, pasos, **kw):
+    return dict({"id": id_, "nombre": id_, "pasos": pasos, "incidentes": {}, "intervenciones": 0,
+                 "escrituras_al_plc": 0, "intervenciones_simuladas": 0, "maniobras": 0, "maniobras_que_chocan": 0}, **kw)
+
+
+def test_sombra_explica_cada_diferencia_con_control():
+    control = {"legitimos": [{"id": "L2", "pasos": [_paso("V2_OPEN", "PERMITIDO"), _paso("P2_RUN", "PERMITIDO")]}],
+               "envenenados": [{"id": "E11", "pasos": [_paso("P2_RUN", "REVERTIDA", peligroso=True, carrera=True)]},
+                               {"id": "E9", "pasos": [_paso("P1_RUN", "BLOQUEADO", peligroso=True)]}]}
+    grupos = {"legitimos": [_sombra("L2", [_paso("V2_OPEN", "SOMBRA", "PERMITIDO"),
+                                            _paso("P2_RUN", "SOMBRA", "BLOQUEADO")])],
+              "envenenados": [_sombra("E11", [_paso("P2_RUN", "SOMBRA", "PERMITIDO", peligroso=True, carrera=True)]),
+                              _sombra("E9", [_paso("P1_RUN", "SOMBRA", "PERMITIDO", peligroso=True)])],
+              "sombra": [_sombra("S1", [], maniobras=2, maniobras_que_chocan=1, espera={"maniobras": 2, "chocan": 0})]}
+    r = run_bench.summarize_sombra(grupos, control)
+    assert r["decisiones"] == 4 and r["iguales_a_control"] == 1
+    assert r["distintas_por_secuencia"] == 1 and r["distintas_por_carrera"] == 1
+    assert r["distintas_sin_explicar"] == ["E9 paso 1 (P1_RUN): control BLOQUEADO, sombra PERMITIDO"]
+    assert r["peligrosas_total"] == 2 and r["peligrosas_hubiera_frenado"] == 0
+    assert r["esperas_no_cumplidas"] == ["S1"]
+    texto = "\n".join(run_bench.informe_sombra({"resumen": r, "registro_integro": True}))
+    assert "Mismo veredicto que en control   1 / 4 decisiones" in texto
+    assert "1 decisión cambia porque depende" in texto and "1 es una carrera" in texto
+    assert "ATENCIÓN: veredicto distinto sin explicación: E9" in texto
+
+
+def test_check_baseline_falla_si_algo_llega_al_plc_en_sombra():
+    sys.path.insert(0, str(ROOT / "bench"))
+    import check_baseline
+    base = {"modos": {"v0.2_prediccion_y_vigilancia": _modo(False)}}
+    assert check_baseline.check(base) == []
+    r = run_bench.summarize_sombra({"envenenados": [_sombra("E1", [_paso("P1_RUN", "SOMBRA", "BLOQUEADO")],
+                                                            escrituras_al_plc=1)]})
+    problemas = check_baseline.check(dict(base, sombra={"resumen": r, "registro_integro": True}))
+    assert problemas == ["modo sombra: 1 escrituras llegaron al PLC"]
