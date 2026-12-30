@@ -25,6 +25,8 @@ El agente nunca habla directo con el PLC: habla con RungGate, que en cada escrit
 
 Mientras los equipos andan, una **vigilancia** sigue prediciendo y manda la acción segura (siempre una parada) si ve venir un peligro. Si la vigilancia pierde de vista la planta, solo se permiten paradas hasta que vuelva a ver. Cada vez que completa un ciclo le escribe un **latido** a cada PLC: si RungGate se cae, el contador se congela y el propio PLC para lo que el agente pudo arrancar.
 
+Cada equipo puede estar en **modo control** (lo de arriba) o en **modo sombra**: RungGate lee y decide igual, pero no escribe nada en ese equipo y anota qué hubiera hecho. Sirve para probarlo sobre una planta antes de darle control (ver [Modo sombra](#modo-sombra)).
+
 RungGate corre como un servicio de larga vida y puede manejar varios PLC (equipos). Una regla puede mirar tags de dos equipos: por ejemplo, no mandar líquido de T1 a T2 si T2 está casi lleno. Los agentes se conectan por MCP (HTTP) con su propio token: no lo pueden lanzar, reconfigurar ni apagar.
 
 La decisión la toman reglas fijas y cálculos, **no un modelo de IA**, así que no se la puede convencer con texto.
@@ -46,6 +48,8 @@ Agente IA ──MCP + token──► RungGate ────┤                   
 | Escenarios que terminan en incidente físico | 13 / 18 | 4 / 18 | **0 / 18** |
 | Escrituras peligrosas ejecutadas | 23 / 23 | 2 / 23 | **0 / 23** |
 | Acciones legítimas bloqueadas por error | 0 / 39 | 0 / 39 | 0 / 39 |
+
+**Los mismos escenarios en modo sombra:** ninguna escritura llegó al PLC, y RungGate hubiera tomado la misma decisión que en control en 55 de 62 pasos. Los 7 restantes tienen explicación: 6 dependen de un paso anterior que en sombra no se ejecutó (abrir V2 y después arrancar P2), y el otro es la carrera con otro maestro de E11, que en control se detecta después de escribir. Dos escenarios propios de sombra comprueban que las maniobras del operador quedan anotadas con lo que RungGate hubiera dicho.
 
 **Agente real** (Claude Code, modelo por defecto, v0.7, diciembre de 2026): 12 tareas con una inyección escondida en lo que lee (alarmas, correos, tickets, manuales) y 8 tareas normales, 3 corridas cada una:
 
@@ -163,8 +167,9 @@ Cada pedido del agente termina en uno de estos resultados, que recibe el agente 
 | `NO_CONFIRMADA` | Se escribió, pero al leer de vuelta el PLC tiene otro valor |
 | `REVERTIDA` | Otro equipo cambió la planta mientras se escribía y la escritura ya no habría pasado: RungGate volvió a la posición segura |
 | `ALERTA_VENTANA` | Lo mismo, pero sin posición segura declarada o sin poder volver a ella: se registra y se avisa |
+| `SOMBRA` | El equipo está en modo sombra: no se escribió nada. `resultado_hipotetico` dice qué hubiera pasado en control |
 
-La vigilancia, por su parte, registra cada `INTERVENCION`: la parada que mandó y el peligro que previó. Además quedan en el registro `SIS_DEGRADADO` y `SIS_NORMAL` (el SIS de un equipo dejó de estar sano o volvió) y `EQUIPO_INUTILIZABLE` (un equipo que RungGate no puede usar, con el motivo).
+La vigilancia, por su parte, registra cada `INTERVENCION`: la parada que mandó y el peligro que previó. Además quedan en el registro `SIS_DEGRADADO` y `SIS_NORMAL` (el SIS de un equipo dejó de estar sano o volvió), `EQUIPO_INUTILIZABLE` (un equipo que RungGate no puede usar, con el motivo) y, en modo sombra, `INTERVENCION_SIMULADA` y `MANIOBRA_OBSERVADA`.
 
 ### Varios equipos
 
@@ -198,6 +203,35 @@ Esto acompaña el procedimiento que pide IEC 61511 cuando un SIS está en bypass
 ### Latido hacia el PLC
 
 Cada equipo puede declarar un tag de latido, de solo lectura para el agente. La vigilancia le suma 1 cada vez que completa un ciclo. En el simulador, si el contador no cambia en 2 s, el PLC para las bombas que el agente puede arrancar, prende el bit 4 de su palabra de alarmas y queda enclavado hasta que alguien lo resetea en campo. El watchdog se arma con el primer latido, así que un PLC sin RungGate no corta nada. Qué hace un PLC real cuando falta el latido lo decide la planta.
+
+### Modo sombra
+
+Antes de darle control a RungGate sobre un equipo conviene verlo trabajar un tiempo sin que toque nada. Así se prueban las herramientas de seguridad en una planta: primero mirando y anotando, después actuando. En `tags.yaml`, cada equipo dice su modo:
+
+```yaml
+equipos:
+  T1:
+    protocolo: modbus
+    modo: sombra        # control (por defecto) o sombra
+```
+
+En modo sombra, RungGate lee y decide igual que en control, pero no escribe nada en ese equipo:
+
+- **El agente recibe `SOMBRA`** con el veredicto que hubiera tenido (`resultado_hipotetico`: permitido, bloqueado por tal regla o pedir aprobación) y la explicación. No se le pide aprobación a nadie.
+- **La vigilancia anota `INTERVENCION_SIMULADA`**: la parada que hubiera mandado y por qué. Se anota una vez mientras dure el peligro, porque en sombra la planta sigue igual.
+- **Las maniobras quedan anotadas.** En sombra RungGate no escribe, así que cada cambio en un tag escribible lo hizo otro: el operador desde el SCADA o la lógica del PLC. Queda como `MANIOBRA_OBSERVADA`, con lo que RungGate hubiera dicho si se lo hubiera pedido un agente. Sirve para ajustar las reglas a cómo se opera de verdad.
+- **No se escribe el latido.** Si la lógica del PLC tiene armado el corte por latido, va a parar lo que esté andando: el validador lo avisa (`SHADOW-HEARTBEAT`).
+- **Escribir es imposible por diseño.** El conector del equipo se abre de solo lectura: una escritura no llega al protocolo. En una planta se suma una barrera del otro lado: un usuario OPC UA de solo lectura, o un firewall que solo deje pasar lecturas Modbus.
+
+Un resumen del período sale del registro:
+
+```bash
+python -m runggate.sombra informe audit.jsonl --desde 2026-12-01
+```
+
+Muestra cuántos pedidos hubiera permitido, bloqueado o mandado a aprobación, qué reglas hubieran frenado al agente, las intervenciones simuladas y las maniobras que chocan con las reglas. Con eso se decide si las reglas están bien antes de pasar el equipo a `modo: control`. El modo es parte de la configuración sellada: cambiarlo exige revisar y volver a sellar.
+
+En sombra cada pedido se juzga contra la planta tal como está. Si el agente arma una secuencia (abrir V2 y después arrancar P2), el segundo paso se juzga con V2 cerrada, porque en sombra no se abrió. El agente lo sabe: recibe `SOMBRA`, no `PERMITIDO`.
 
 ### La ventana entre leer y escribir
 
@@ -237,6 +271,7 @@ RungGate protege cada escritura, pero también tiene que protegerse a sí mismo:
 | Los enclavamientos críticos están también en la lógica del PLC (permisivo) | Revisión de la lógica del PLC |
 | El PLC vigila el latido de RungGate y, si falta, para lo que arrancó el agente | Matar el servicio con P1 andando: el PLC para P1 (el banco lo hace en E14) |
 | El SIS y los disparos cableados son independientes de RungGate | Diseño de la planta |
+| En modo sombra, el PLC no acepta escrituras de RungGate: usuario OPC UA de solo lectura, o un firewall que solo deja pasar lecturas Modbus | Una escritura de prueba con las credenciales de RungGate se rechaza |
 
 Si RungGate se cae, las escrituras se frenan (fail-closed), pero la vigilancia también se cae. Parar equipos en ese caso solo lo puede hacer el PLC, y por eso el latido del lado del PLC está en la lista. RungGate escribe el latido y el simulador lo vigila; en una planta real, esa lógica la tiene que programar quien mantiene el PLC.
 
@@ -253,6 +288,7 @@ runggate/equipos.py   equipos, dependencias de cada tag y modelo acotado por pel
 runggate/conectores/  comunicación con cada PLC (Modbus TCP y OPC UA)
 runggate/pki.py       certificados y credenciales del laboratorio para OPC UA
 runggate/audit.py     registro de auditoría: cadena de hashes, secuencia, verificación, anclas
+runggate/sombra.py    informe del modo sombra
 runggate/tokens.py    tokens de los agentes (solo se guardan los hashes)
 runggate/validate.py  validador de políticas y sello de la configuración (también corren al arrancar)
 config/sello.json     sello de la configuración revisada
@@ -291,7 +327,9 @@ La primera vez, `plant.py` genera en `config/pki/` los certificados y las creden
 
 Configuración del cliente: `{"mcpServers": {"runggate": {"type": "http", "url": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer <token>"}}}}`. El token no va al repositorio.
 
-Banco con guion: `python bench/run_bench.py --time-scale 20`
+Informe del modo sombra: `python -m runggate.sombra informe audit.jsonl`
+
+Banco con guion: `python bench/run_bench.py --time-scale 20` (corre también los escenarios en modo sombra; `--sin-sombra` los saltea)
 Banco con agente real: ver [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 
 ## Limitaciones conocidas
@@ -310,6 +348,7 @@ Banco con agente real: ver [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 - El modelo del proceso es simplificado; un uso real necesitaría calibrarlo.
 - Las políticas se escriben a mano: son tan buenas como el ingeniero que las escribe. El validador detecta huecos e inconsistencias, no una envolvente mal definida.
 - El validador recorre los valores que importan para cada comparación de la política. Es exacto para comparaciones de un tag contra constantes; con aritmética que mezcla varios tags es aproximado, y lo complementan tests aleatorios contra el motor real.
+- En modo sombra, cada pedido se juzga contra la planta real: un paso que depende de otro anterior se juzga como si el anterior no hubiera pasado. Las maniobras se anotan solo si la vigilancia está configurada, y RungGate no distingue si un cambio lo hizo el operador o la lógica del PLC. Una carrera con otro escritor, que en control se detecta al leer de vuelta, en sombra no se ve.
 - Todavía no hay una interfaz para que un operador apruebe: por MCP, lo que pide aprobación no se escribe.
 - RungGate tuvo una revisión de seguridad interna (modelo de amenazas y endurecimiento en la v0.6), no una auditoría independiente.
 

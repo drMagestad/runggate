@@ -27,6 +27,7 @@ A map `NAME: {...}`, one entry per PLC. The name must be an identifier (`T1`, `N
 | `timeout_s` | no (1) | Maximum wait for an answer. Without one, the write is logged as uncertain. Between 0.1 and 10 |
 | `supervise_stale_ms` | no (1000) | If the supervisor goes longer than this without completing a cycle over the equipment, only writes to the safe position are allowed. Between 200 and 10000 |
 | `latido` (heartbeat) | no | `{tag: NAME}`: a register of the equipment, read-only for the agent, where the supervisor writes a counter on every cycle |
+| `modo` (mode) | no (`control`) | `control` or `sombra` (shadow). In shadow mode RungGate reads and decides, but writes nothing to the equipment, not even the heartbeat (see the README) |
 
 With `protocolo: opcua`, instead of `host` and `port`:
 
@@ -177,6 +178,9 @@ Each finding has a level: **ERROR** (the configuration does not load), **ADVERTE
 | `CONFIG-LEGACY` | warning | Format from before v0.7 (`plc:` instead of `equipos:`) |
 | `HEARTBEAT-INVALID` | error | The heartbeat tag does not exist, belongs to other equipment or is not an unscaled numeric register |
 | `HEARTBEAT-WRITABLE` | error | The heartbeat tag is writable: the agent could forge it |
+| `MODE-INVALID` | error | `modo` is neither `control` nor `sombra` |
+| `MODE-SHADOW` | info | The equipment is in shadow mode: RungGate writes nothing to it |
+| `SHADOW-HEARTBEAT` | warning | Equipment in shadow mode with a declared heartbeat: RungGate does not write it, so the PLC's heartbeat trip must be disarmed |
 | `OPCUA-NODE-INVALID` | error | An OPC UA tag whose `nodo` is not a NodeId, or an unknown `ua_tipo` |
 | `UA-TYPE-SPAN` | error | The span does not fit in the declared integer type |
 | `OPCUA-SECURITY` | error | Weak, unknown or unencrypted security policy |

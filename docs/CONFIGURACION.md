@@ -25,6 +25,7 @@ Un mapa `NOMBRE: {...}`, un equipo por PLC. El nombre tiene que ser un identific
 | `timeout_s` | no (1) | Espera máxima de una respuesta. Sin respuesta, la escritura queda como incierta. Entre 0,1 y 10 |
 | `supervise_stale_ms` | no (1000) | Si la vigilancia pasa más que esto sin completar un ciclo sobre el equipo, solo se permiten escrituras a la posición segura. Entre 200 y 10000 |
 | `latido` | no | `{tag: NOMBRE}`: un registro del equipo, de solo lectura para el agente, donde la vigilancia escribe un contador en cada ciclo |
+| `modo` | no (`control`) | `control` o `sombra`. En sombra RungGate lee y decide, pero no escribe nada en el equipo, ni el latido (ver el README) |
 
 Con `protocolo: opcua`, en lugar de `host` y `port`:
 
@@ -175,6 +176,9 @@ Cada hallazgo tiene un nivel: **ERROR** (la configuración no carga), **ADVERTEN
 | `CONFIG-LEGACY` | advertencia | Formato anterior a la v0.7 (`plc:` en lugar de `equipos:`) |
 | `HEARTBEAT-INVALID` | error | El tag de latido no existe, es de otro equipo o no es un registro numérico sin escala |
 | `HEARTBEAT-WRITABLE` | error | El tag de latido es escribible: el agente podría falsificarlo |
+| `MODE-INVALID` | error | `modo` no es `control` ni `sombra` |
+| `MODE-SHADOW` | info | El equipo está en modo sombra: RungGate no escribe nada en él |
+| `SHADOW-HEARTBEAT` | advertencia | Un equipo en sombra con latido declarado: RungGate no lo escribe, así que el corte por latido del PLC tiene que estar desarmado |
 | `OPCUA-NODE-INVALID` | error | Un tag OPC UA con un `nodo` que no es un NodeId o un `ua_tipo` desconocido |
 | `UA-TYPE-SPAN` | error | El span no entra en el tipo entero declarado |
 | `OPCUA-SECURITY` | error | Política de seguridad débil, desconocida o sin cifrado |

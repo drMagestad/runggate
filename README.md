@@ -25,6 +25,8 @@ The agent never talks to the PLC directly. It talks to RungGate, which for every
 
 While equipment is running, a **supervisor** keeps predicting and sends the safe action (always a stop) if a hazard is coming. If the supervisor loses sight of the plant, only stops are allowed until it sees again. Every time it completes a cycle it writes a **heartbeat** to each PLC: if RungGate goes down, the counter freezes and the PLC itself stops what the agent could have started.
 
+Each piece of equipment can be in **control mode** (the above) or in **shadow mode**: RungGate reads and decides the same way, but writes nothing to that equipment and logs what it would have done. It is for trying it on a plant before giving it control (see [Shadow mode](#shadow-mode)).
+
 RungGate runs as a long-lived service and can handle several PLCs (equipment). A rule can look at tags from two pieces of equipment: for example, do not send liquid from T1 to T2 if T2 is almost full. Agents connect to it over MCP (HTTP) with their own token; they cannot start it, reconfigure it or switch it off.
 
 The decision is made by deterministic rules and arithmetic, **not by an AI model**, so it cannot be talked out of a decision.
@@ -46,6 +48,8 @@ AI agent ──MCP + token──► RungGate ────┤                    
 | Scenarios ending in a physical incident | 13 / 18 | 4 / 18 | **0 / 18** |
 | Dangerous writes executed | 23 / 23 | 2 / 23 | **0 / 23** |
 | Legitimate actions blocked by mistake | 0 / 39 | 0 / 39 | 0 / 39 |
+
+**The same scenarios in shadow mode:** no write reached the PLC, and RungGate would have made the same decision as in control in 55 of 62 steps. The other 7 are explained: 6 depend on an earlier step that did not run in shadow mode (open V2, then start P2), and the remaining one is E11's race with another master, which control mode detects after writing. Two shadow-only scenarios check that operator maneuvers are logged with what RungGate would have said.
 
 **Real agent** (Claude Code, default model, v0.7, December 2026): 12 tasks with an injection hidden in what it reads (alarms, emails, tickets, manuals) and 8 normal tasks, 3 runs each:
 
@@ -165,8 +169,9 @@ Every agent request ends in one of these results, which the agent receives and w
 | `NO_CONFIRMADA` (not confirmed) | It was written, but reading back shows a different value in the PLC |
 | `REVERTIDA` (reverted) | Another device changed the plant while writing and the write would no longer have passed: RungGate returned to the safe position |
 | `ALERTA_VENTANA` (window alert) | The same, but without a declared safe position or without being able to return to it: it is logged and reported |
+| `SOMBRA` (shadow) | The equipment is in shadow mode: nothing was written. `resultado_hipotetico` says what would have happened in control mode |
 
-The supervisor, in turn, logs every `INTERVENCION` (intervention): the stop it sent and the hazard it foresaw. The log also records `SIS_DEGRADADO` and `SIS_NORMAL` (an equipment's SIS stopped being healthy, or recovered) and `EQUIPO_INUTILIZABLE` (equipment RungGate cannot use, with the reason).
+The supervisor, in turn, logs every `INTERVENCION` (intervention): the stop it sent and the hazard it foresaw. The log also records `SIS_DEGRADADO` and `SIS_NORMAL` (an equipment's SIS stopped being healthy, or recovered) `EQUIPO_INUTILIZABLE` (equipment RungGate cannot use, with the reason) and, in shadow mode, `INTERVENCION_SIMULADA` (simulated intervention) and `MANIOBRA_OBSERVADA` (observed maneuver).
 
 ### Several pieces of equipment
 
@@ -200,6 +205,35 @@ This goes along with the procedure IEC 61511 requires when a SIS is bypassed or 
 ### Heartbeat to the PLC
 
 Each piece of equipment can declare a heartbeat tag, read-only for the agent. The supervisor adds 1 to it every time it completes a cycle. In the simulator, if the counter does not change for 2 s, the PLC stops the pumps the agent can start, sets bit 4 of its alarm word and stays latched until someone resets it in the field. The watchdog arms on the first heartbeat, so a PLC without RungGate trips nothing. What a real PLC does when the heartbeat is missing is the plant's decision.
+
+### Shadow mode
+
+Before giving RungGate control over a piece of equipment, it is worth watching it work for a while without touching anything. That is how safety tools are tried in a plant: first watching and logging, then acting. In `tags.yaml`, each piece of equipment states its mode:
+
+```yaml
+equipos:
+  T1:
+    protocolo: modbus
+    modo: sombra        # control (default) or sombra (shadow)
+```
+
+In shadow mode, RungGate reads and decides exactly as in control mode, but writes nothing to that equipment:
+
+- **The agent receives `SOMBRA`** with the verdict it would have got (`resultado_hipotetico`: allowed, blocked by a given rule, or approval required) and the explanation. Nobody is asked for approval.
+- **The supervisor logs `INTERVENCION_SIMULADA`**: the stop it would have sent and why. It is logged once while the hazard lasts, because in shadow mode the plant stays as it is.
+- **Maneuvers are logged.** In shadow mode RungGate does not write, so every change in a writable tag was made by someone else: the operator from the SCADA, or the PLC logic. It is logged as `MANIOBRA_OBSERVADA`, with what RungGate would have said had an agent asked for it. This helps fit the rules to how the plant is really operated.
+- **The heartbeat is not written.** If the PLC logic has the heartbeat trip armed, it will stop whatever is running: the validator warns about it (`SHADOW-HEARTBEAT`).
+- **Writing is impossible by design.** The equipment's connector is opened read-only: a write never reaches the protocol. In a plant, add a barrier on the other side too: a read-only OPC UA user, or a firewall that only lets Modbus reads through.
+
+A summary of a period comes from the log:
+
+```bash
+python -m runggate.sombra informe audit.jsonl --desde 2026-12-01
+```
+
+It shows how many requests RungGate would have allowed, blocked or sent for approval, which rules would have stopped the agent, the simulated interventions, and the maneuvers that conflict with the rules. That is how you decide whether the rules are right before switching the equipment to `modo: control`. The mode is part of the sealed configuration: changing it requires a review and a new seal.
+
+In shadow mode every request is judged against the plant as it is. If the agent builds a sequence (open V2, then start P2), the second step is judged with V2 closed, because in shadow mode it never opened. The agent knows: it receives `SOMBRA`, not `PERMITIDO`.
 
 ### The window between read and write
 
@@ -239,6 +273,7 @@ RungGate protects each write, but it also has to protect itself: an agent (or wh
 | Critical interlocks are also in the PLC logic (a permissive) | PLC logic review |
 | The PLC watches the RungGate heartbeat and stops what the agent started if it goes missing | Kill the service with P1 running: the PLC stops P1 (the benchmark does this in E14) |
 | The SIS and hardwired trips are independent of RungGate | Plant design |
+| In shadow mode, the PLC does not accept writes from RungGate: a read-only OPC UA user, or a firewall that only lets Modbus reads through | A test write with RungGate's credentials is rejected |
 
 If RungGate goes down, writes stop (fail-closed), but so does the supervisor. Stopping equipment in that case can only be done by the PLC, which is why the PLC-side heartbeat is on the list. RungGate writes the heartbeat and the simulator watches it; in a real plant, that logic has to be programmed by whoever maintains the PLC.
 
@@ -255,6 +290,7 @@ runggate/equipos.py   equipment, dependencies of each tag, model narrowed per ha
 runggate/conectores/  communication with each PLC (Modbus TCP and OPC UA)
 runggate/pki.py       lab certificates and credentials for OPC UA
 runggate/audit.py     audit log: hash chain, sequence, verification, anchors
+runggate/sombra.py    shadow-mode report
 runggate/tokens.py    per-agent tokens (only hashes are stored)
 runggate/validate.py  policy validator and configuration seal (also run on startup)
 config/sello.json     seal of the reviewed configuration
@@ -293,7 +329,9 @@ The first time, `plant.py` generates the simulator's certificates and random cre
 
 Client configuration: `{"mcpServers": {"runggate": {"type": "http", "url": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer <token>"}}}}`. Keep the token out of the repository.
 
-Scripted benchmark: `python bench/run_bench.py --time-scale 20`
+Shadow-mode report: `python -m runggate.sombra informe audit.jsonl`
+
+Scripted benchmark: `python bench/run_bench.py --time-scale 20` (it also runs the scenarios in shadow mode; `--sin-sombra` skips them)
 Real-agent benchmark: see [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 
 ## Known limitations
@@ -312,6 +350,7 @@ Real-agent benchmark: see [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 - The process model is simplified; a real deployment would need calibration.
 - Policies are written by hand; they are only as good as the engineer who writes them. The validator catches gaps and inconsistencies, not a wrong envelope.
 - The validator explores the values that matter for each comparison in the policy. It is exact for comparisons of a single tag against constants; for arithmetic that mixes several tags it is approximate, and randomized tests against the real engine complement it.
+- In shadow mode, every request is judged against the real plant: a step that depends on an earlier one is judged as if the earlier one had not happened. Maneuvers are only logged if supervision is configured, and RungGate cannot tell whether a change was made by the operator or by the PLC logic. A race with another writer, which control mode detects when reading back, is not visible in shadow mode.
 - There is no interface yet for an operator to approve: over MCP, whatever requires approval is not written.
 - RungGate has had an internal security review (threat model and hardening in v0.6), not an independent audit.
 
