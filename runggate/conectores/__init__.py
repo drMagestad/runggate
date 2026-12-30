@@ -11,6 +11,9 @@ Todos ofrecen lo mismo, así el resto de RungGate decide sin saber qué protocol
 
 Un conector puede dejar el equipo `inutilizable` (con el motivo) cuando el problema no se
 arregla reintentando: un certificado que no es el fijado, un tipo de dato que no coincide.
+
+Desde la v0.9 un equipo en modo sombra se abre envuelto en `SoloLectura`: lee como siempre,
+pero `escribir` no llega nunca al protocolo.
 """
 
 
@@ -35,3 +38,25 @@ def crear(nombre, cfg, tags, client_factory, base_dir=None, opcua_factory=None):
         from .opcua import OpcUaConector
         return OpcUaConector(nombre, cfg, tags, opcua_factory, base_dir=base_dir)
     raise ValueError(f"protocolo no soportado: {protocolo}")
+
+
+class SoloLectura:
+    """Envuelve un conector para un equipo en modo sombra: lee, pero nunca escribe.
+
+    RungGate no debería intentar escribir en un equipo en sombra; si por un error lo hiciera,
+    la escritura termina acá, sin tocar el protocolo, y queda contada en `rechazadas`.
+    """
+
+    MOTIVO = "el equipo está en modo sombra: RungGate solo lee"
+
+    def __init__(self, conector):
+        self._c = conector
+        self.rechazadas = 0
+
+    def __getattr__(self, name):
+        # leer, conectar, cerrar, normalizar, crudo, motivo, inutilizable... van al conector.
+        return getattr(self._c, name)
+
+    def escribir(self, tag, valor):
+        self.rechazadas += 1
+        return "fallida", self.MOTIVO
