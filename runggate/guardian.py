@@ -26,6 +26,13 @@ cada equipo (sección `sis:`). Si el SIS de un equipo no está sano, o no se pue
 permiten las escrituras que llevan ese equipo a su estado seguro. Un equipo que el conector deja
 inutilizable (certificado que no es el fijado, tipo de dato que no coincide) se registra como
 EQUIPO_INUTILIZABLE y todo lo que dependa de él se bloquea, con el motivo a la vista.
+
+Desde la v0.9 cada equipo puede estar en modo control (el de siempre) o en modo sombra. En
+sombra, RungGate lee y decide igual, pero no escribe nada en ese equipo: ni lo que pide el
+agente, ni las paradas de la vigilancia, ni el latido. El agente recibe SOMBRA con el veredicto
+que hubiera tenido; la vigilancia anota INTERVENCION_SIMULADA; y cada cambio que se ve en un tag
+escribible (lo hizo el operador o la lógica del PLC, porque RungGate no fue) queda como
+MANIOBRA_OBSERVADA con lo que RungGate hubiera dicho. `python -m runggate.sombra informe` lo resume.
 """
 import sys
 import threading
@@ -34,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .audit import AuditLog, ChainError, LogBusy  # noqa: F401  (se re-exportan)
-from .conectores import PLCError, crear
+from .conectores import PLCError, SoloLectura, crear
 from .conectores.modbus import _eng, modbus_client  # noqa: F401  (se re-exportan)
 from .engine import ALLOW, APPROVAL, DENY, Decision, InterlockEngine
 from .equipos import ModeloAcotado, bloqueos, dependencias, dependencias_vigilancia, equipos_y_tags
@@ -50,6 +57,11 @@ REVERTED = "REVERTIDA"                   # otro escritor cambió el estado en la
 WINDOW_ALERT = "ALERTA_VENTANA"          # igual que REVERTIDA, pero sin posición segura declarada o sin poder volver
 # Resultados en los que la escritura llegó (o pudo llegar) al PLC y quedó escrita.
 EXECUTED = {ALLOW, WRITE_UNCERTAIN, NOT_CONFIRMED, WINDOW_ALERT}
+# Modo sombra (v0.9): no se escribió nada; el veredicto que hubiera tenido va en `hipotetico`.
+SHADOW = "SOMBRA"
+SIM_INTERVENTION = "INTERVENCION_SIMULADA"
+OBSERVED = "MANIOBRA_OBSERVADA"
+CONTROL, SOMBRA_MODO = "control", "sombra"
 
 DEFAULT_MAX_STATE_AGE_MS = 250
 MAX_MOTIVO_LEN = 500   # lo que escribe el agente entra al registro, pero acotado
@@ -171,7 +183,20 @@ class Guardian:
         self.max_state_age_s = {e: c.get("max_state_age_ms", DEFAULT_MAX_STATE_AGE_MS) / 1000.0 for e, c in self.equipos.items()}
         self.supervise_stale_s = {e: c.get("supervise_stale_ms", DEFAULT_SUPERVISE_STALE_MS) / 1000.0
                                   for e, c in self.equipos.items()}
-        self.latidos = {e: c["latido"]["tag"] for e, c in self.equipos.items() if c.get("latido")}
+        # Modo de cada equipo. En sombra no se escribe nada, tampoco el latido.
+        self.modos = {e: c.get("modo", CONTROL) for e, c in self.equipos.items()}
+        self.en_sombra = {e for e, m in self.modos.items() if m == SOMBRA_MODO}
+        self.latidos = {e: c["latido"]["tag"] for e, c in self.equipos.items()
+                        if c.get("latido") and e not in self.en_sombra}
+        self.simulated_interventions = 0
+        self._simuladas = set()   # reglas de vigilancia con una intervención simulada en curso
+        self._foto_sombra = {}    # último valor visto de cada tag escribible de un equipo en sombra
+        if self.en_sombra:
+            cuales = ", ".join(sorted(self.en_sombra))
+            self.log.append({"ts": time.time(), "agent": "runggate", "verdict": "MODO_SOMBRA", "rules": [],
+                             "equipos": sorted(self.en_sombra),
+                             "reasons": [f"Equipos en modo sombra: {cuales}. RungGate lee y anota qué hubiera hecho, "
+                                         "pero no escribe nada en ellos."], "runggate": enabled}, sync=True)
         self.deps = dependencias(self.tags, rt.rules, rt.model_cfg, predictive=predictive)
         self.enabled = enabled
         self.clock = clock
@@ -286,6 +311,8 @@ class Guardian:
                 continue
             vistos |= eqs
             estados.update(state)
+        if self.en_sombra:
+            self._maniobras(estados)
         now = self._age_clock()
         for eq in sorted(self.equipos):
             if eq in fallas:
@@ -307,19 +334,67 @@ class Guardian:
 
     def _supervise_rule(self, r, state):
         eta = self.model.time_to_hazard(state, r["hazard"], r["horizon_s"])
-        if eta is None:
+        acts = {t: v for t, v in r["safe_action"].items() if state.get(t) != bool(v)} if eta is not None else {}
+        simuladas = {t: v for t, v in acts.items() if self.tags[t]["equipo"] in self.en_sombra}
+        reales = {t: v for t, v in acts.items() if t not in simuladas}
+        if reales:
+            # Las paradas no esperan al registro: se escriben primero y se anotan después.
+            results = {t: self._raw_write(t, v, sup=True)[0] for t, v in reales.items()}
+            self.interventions += 1
+            self._log_safe({
+                "ts": time.time(), "agent": "runggate/supervision", "tag": list(reales), "value": list(reales.values()),
+                "verdict": "INTERVENCION", "rules": [r["id"]], "reasons": [f"{r['reason']} (peligro previsto en ~{eta:.0f} s)"],
+                "write_result": results, "state": state, "runggate": True,
+            })
+        if not simuladas:
+            self._simuladas.discard(r["id"])
             return
-        acts = {t: v for t, v in r["safe_action"].items() if state.get(t) != bool(v)}
-        if not acts:
+        # En sombra la planta sigue igual en el ciclo siguiente: se anota una vez mientras dure el peligro.
+        if r["id"] in self._simuladas:
             return
-        # Las paradas no esperan al registro: se escriben primero y se anotan después.
-        results = {t: self._raw_write(t, v, sup=True)[0] for t, v in acts.items()}
-        self.interventions += 1
+        self._simuladas.add(r["id"])
+        self.simulated_interventions += 1
         self._log_safe({
-            "ts": time.time(), "agent": "runggate/supervision", "tag": list(acts), "value": list(acts.values()),
-            "verdict": "INTERVENCION", "rules": [r["id"]], "reasons": [f"{r['reason']} (peligro previsto en ~{eta:.0f} s)"],
-            "write_result": results, "state": state, "runggate": True,
+            "ts": time.time(), "agent": "runggate/supervision", "tag": list(simuladas), "value": list(simuladas.values()),
+            "verdict": SIM_INTERVENTION, "rules": [r["id"]],
+            "reasons": [f"{r['reason']} (peligro previsto en ~{eta:.0f} s). Modo sombra: no se tocó nada; "
+                        f"en control RungGate hubiera puesto {', '.join(f'{t}={_fmt(self._valor(t, v))}' for t, v in simuladas.items())}."],
+            "state": state, "runggate": True,
         })
+
+    def _valor(self, tag, v):
+        """Un valor de la política (0/1 en una acción segura) como lo ve el agente: booleano si el tag lo es."""
+        return bool(v) if self.tags[tag]["tipo"] == "bool" else v
+
+    def _maniobras(self, estados):
+        """Anota cada cambio en un tag escribible de un equipo en sombra, con lo que RungGate hubiera dicho.
+
+        En sombra RungGate no escribe, así que el cambio lo hizo otro: el operador desde el SCADA o
+        la lógica del PLC. Se decide como si alguien lo hubiera pedido con la planta como estaba:
+        los tags que cambiaron, con su valor anterior; el resto, como se leyó ahora.
+        """
+        cambios = {}
+        for t, m in self.tags.items():
+            if m["equipo"] not in self.en_sombra or m.get("writable", True) is False or t not in estados:
+                continue
+            antes = self._foto_sombra.get(t)
+            if antes is not None and antes != estados[t]:
+                cambios[t] = antes
+            self._foto_sombra[t] = estados[t]
+        if not cambios:
+            return
+        previo = dict(estados, **cambios)
+        for t, antes in sorted(cambios.items()):
+            nuevo = estados[t]
+            try:
+                d = self._sis_block(t, nuevo, previo) or self.engine.decide(t, nuevo, previo, self.clock())
+            except Exception as e:  # una regla que mira un tag que no se leyó, por ejemplo
+                d = Decision("SIN_EVALUAR", t, nuevo, ["INTERNO"], [f"No se pudo evaluar: {type(e).__name__}: {e}"[:MAX_MOTIVO_LEN]])
+            self._log_safe({
+                "ts": time.time(), "agent": "runggate/sombra", "verdict": OBSERVED, "equipo": self.tags[t]["equipo"],
+                "tag": t, "value": nuevo, "anterior": antes, "hipotetico": d.verdict, "rules": d.rules,
+                "reasons": d.reasons or ["RungGate lo hubiera permitido."], "state": previo, "runggate": True,
+            })
 
     def _heartbeat(self, eq, estados):
         """Suma 1 al contador de latido del equipo. Si no se puede escribir, el PLC va a actuar: se cuenta y se sigue."""
@@ -365,6 +440,7 @@ class Guardian:
                 with _Candados(self.locks, {e}):
                     leido = self._read_or_none({e})[0]
                 out[e] = {"estado": "ok" if leido is not None else "sin_conexion"}
+            out[e]["modo"] = self.modos[e]
             if e in self.sis:
                 out[e]["sis"] = {True: "sano", False: "no_sano"}.get(self._sis_estado.get(e), "desconocido")
         return out
@@ -468,8 +544,10 @@ class Guardian:
         def uno(e, c):
             tags = {n: m for n, m in self.tags.items() if m["equipo"] == e}
             if self._conector_factory is not None:
-                return self._conector_factory(e, c, tags)
-            return crear(e, c, tags, client_factory, base_dir=self._base_dir)
+                con = self._conector_factory(e, c, tags)
+            else:
+                con = crear(e, c, tags, client_factory, base_dir=self._base_dir)
+            return SoloLectura(con) if c.get("modo", CONTROL) == SOMBRA_MODO else con
         return {e: uno(e, c) for e, c in self.equipos.items()}
 
     def read_state(self, equipos=None, sup=False):
@@ -529,6 +607,8 @@ class Guardian:
 
     def _write_guarded(self, tag, value, motivo, entry, t0):
         eqs = self._deps_of(tag)
+        if tag in self.tags and self.tags[tag]["equipo"] in self.en_sombra:
+            return self._write_shadow(tag, value, eqs, entry, t0)
         with _Candados(self.locks, eqs):
             blind = self._blind_block(tag, value)
             if blind is not None:
@@ -548,6 +628,26 @@ class Guardian:
             return self._finish(d, entry, t0, state=state)
         with _Candados(self.locks, eqs):
             return self._commit(d, new, state, read_at, set(d.rules), entry, t0)
+
+    def _write_shadow(self, tag, value, eqs, entry, t0):
+        """Modo sombra: decide como en control, pero no escribe ni pide aprobación. Devuelve SOMBRA."""
+        state = None
+        with _Candados(self.locks, eqs):
+            d = self._blind_block(tag, value)
+            if d is None:
+                state, _ = self._read_or_none(eqs)
+                if state is None:
+                    d = Decision(DENY, tag, value, ["PLC"], [self._read_reason("No se pudo leer el PLC: sin estado no se escribe.")])
+                else:
+                    d, _ = self._decide(tag, value, state)
+        eq = self.tags[tag]["equipo"]
+        dicho = {ALLOW: "lo hubiera permitido", DENY: "lo hubiera bloqueado",
+                 APPROVAL: "hubiera pedido la aprobación de un operador"}.get(d.verdict, f"hubiera respondido {d.verdict}")
+        out = Decision(SHADOW, tag, d.value, d.rules,
+                       [f"{eq} está en modo sombra: no se escribió nada en la planta. En modo control, RungGate {dicho}."]
+                       + d.reasons)
+        out.hipotetico = d.verdict
+        return self._finish(out, dict(entry, hipotetico=d.verdict), t0, state=state)
 
     def _internal_error(self, tag, value, entry, t0, exc):
         detail = f"{type(exc).__name__}: {exc}"[:MAX_MOTIVO_LEN]

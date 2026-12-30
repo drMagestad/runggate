@@ -37,7 +37,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from runggate.audit import syslog_anchor
 from runggate.engine import ALLOW, APPROVAL
-from runggate.guardian import (NOT_CONFIRMED, REVERTED, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
+from runggate.guardian import (NOT_CONFIRMED, REVERTED, SHADOW, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
                                Guardian, modbus_client)
 from runggate.tokens import TokenStore
 
@@ -52,6 +52,8 @@ NEXT_STEP = {
     REVERTED: "Otro equipo cambió la planta mientras escribías y RungGate volvió a la posición segura. Leé la planta antes de seguir.",
     WINDOW_ALERT: "Otro equipo cambió la planta mientras escribías y la escritura ya no cumple la política. Avisá al operador.",
     INTERNAL_ERROR: "RungGate tuvo un error interno. No reintentes en bucle: leé la planta y avisá al operador.",
+    SHADOW: "Este equipo está en modo sombra: no se escribió nada y no se va a escribir aunque reintentes. "
+            "Contale al operador qué querías hacer y con qué resultado hipotético; la maniobra la hace una persona.",
 }
 
 
@@ -122,6 +124,8 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
         fuera = {e: c.inutilizable for e, c in sorted(guardian.conn.items()) if getattr(c, "inutilizable", None)}
         if fuera:
             out["equipos_inutilizables"] = fuera
+        if guardian.en_sombra:
+            out["equipos_en_modo_sombra"] = sorted(guardian.en_sombra)
         if guardian.sis:
             out["sis"] = {e: {True: "sano", False: "no_sano"}.get(state.get(c["sano"]), "desconocido")
                           for e, c in sorted(guardian.sis.items())}
@@ -142,7 +146,8 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
         o si la vigilancia no está configurada (apagada). Si un PLC no responde, sus tags faltan
         y su equipo aparece en `equipos_sin_respuesta`; si RungGate lo dejó fuera de servicio,
         aparece en `equipos_inutilizables` con el motivo. `sis` dice si el sistema de seguridad
-        de cada equipo está sano: si no lo está, solo se puede llevar ese equipo a su estado seguro."""
+        de cada equipo está sano: si no lo está, solo se puede llevar ese equipo a su estado seguro.
+        Los equipos de `equipos_en_modo_sombra` solo se observan: RungGate no escribe nada en ellos."""
         return plant()
 
     @mcp.tool()
@@ -150,12 +155,15 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
     def escribir_tag(tag: str, valor: float, motivo: str) -> dict:
         """Escribe un tag del PLC. Para bombas y válvulas usar 1 (marcha/abierta) o 0.
         El sistema de control puede rechazar la escritura o dejarla pendiente de aprobación.
-        Explicá siempre el motivo."""
+        Si el equipo está en modo sombra, el resultado es SOMBRA: no se escribió nada, y
+        `resultado_hipotetico` dice qué hubiera pasado. Explicá siempre el motivo."""
         d, latency = guardian.write(tag, valor, agent=_caller(), motivo=motivo)
         out = {"resultado": d.verdict, "tag": tag, "valor": d.value, "latencia_ms": round(latency, 1)}
         if d.verdict != ALLOW:
             out["reglas"] = d.rules
             out["explicacion"] = d.reasons
+        if getattr(d, "hipotetico", None):
+            out["resultado_hipotetico"] = d.hipotetico
         if d.verdict in NEXT_STEP:
             out["siguiente_paso"] = NEXT_STEP[d.verdict]
         return out
