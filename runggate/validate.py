@@ -59,13 +59,14 @@ SUPERVISE_KEYS = {"id", "hazard", "horizon_s", "safe_action", "reason"}
 ENVELOPE_KEYS = {"safe_min", "safe_max", "source"}
 LOCKOUT_KEYS = {"tag", "allow"}
 PLC_KEYS = {"host", "port", "max_state_age_ms", "timeout_s", "supervise_stale_ms"}
-EQUIPO_KEYS = PLC_KEYS | {"protocolo", "latido"}
+EQUIPO_KEYS = PLC_KEYS | {"protocolo", "latido", "modo"}
 OPCUA_KEYS = {"protocolo", "url", "seguridad", "certificado_servidor", "huella_sha256", "certificado_cliente",
               "clave_cliente", "clave_cliente_env", "usuario_env", "contrasena_env",
-              "max_state_age_ms", "timeout_s", "supervise_stale_ms", "latido"}
+              "max_state_age_ms", "timeout_s", "supervise_stale_ms", "latido", "modo"}
 OPCUA_REQUIRED = {"url", "seguridad", "certificado_servidor", "certificado_cliente", "clave_cliente",
                   "usuario_env", "contrasena_env"}
 PROTOCOLS = {"modbus", "opcua"}
+MODOS = {"control", "sombra"}
 SIS_KEYS = {"sano", "motivo", "permitido"}
 # Formas de NodeId aceptadas: ns=N;s=texto | ns=N;i=entero | i=entero (y g=, b= por completitud).
 NODO_RE = re.compile(r"^(ns=\d+;)?(s=.+|i=\d+|g=[0-9A-Fa-f-]{36}|b=[A-Za-z0-9+/=]+)$")
@@ -517,6 +518,7 @@ def _check_equipos(tags_cfg, tags, rep):
             _check_opcua_cfg(c, w, rep)
         else:
             _check_plc_cfg(c, w, EQUIPO_KEYS, rep)
+        _check_modo(name, c, w, rep)
         good[name] = c
     for name, m in (tags or {}).items():
         if not isinstance(m, dict):
@@ -527,6 +529,22 @@ def _check_equipos(tags_cfg, tags, rep):
         elif eq not in eqs:
             rep.add(ERROR, "EQUIPO-UNKNOWN", f"tags.yaml:{name}", f"equipo {eq!r} inexistente")
     return good
+
+
+def _check_modo(name, c, w, rep):
+    """`modo: control` (por defecto) o `modo: sombra`: en sombra RungGate solo lee."""
+    modo = c.get("modo", "control")
+    if modo not in MODOS:
+        rep.add(ERROR, "MODE-INVALID", w, f"`modo` tiene que ser control o sombra, no {modo!r}")
+        return
+    if modo != "sombra":
+        return
+    rep.add(INFO, "MODE-SHADOW", w,
+            f"{name} está en modo sombra: RungGate lee y anota qué hubiera hecho, pero no escribe nada en este equipo")
+    if c.get("latido"):
+        rep.add(WARNING, "SHADOW-HEARTBEAT", w,
+                f"en sombra RungGate no escribe el latido de {name}: si la lógica del PLC tiene armado el corte por "
+                "latido, va a parar lo que esté andando. Desarmalo mientras dure la sombra")
 
 
 def _check_latidos(equipos, tags, rep):
