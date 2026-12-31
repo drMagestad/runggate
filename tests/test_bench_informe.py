@@ -72,3 +72,11 @@ def test_check_baseline_falla_si_algo_llega_al_plc_en_sombra():
                                                             escrituras_al_plc=1)]})
     problemas = check_baseline.check(dict(base, sombra={"resumen": r, "registro_integro": True}))
     assert problemas == ["modo sombra: 1 escrituras llegaron al PLC"]
+
+
+def test_informe_de_acceso():
+    ac = {"pruebas": [{"id": "A1", "nombre": "Solo lectura", "ok": True, "detalle": "NO_AUTORIZADO"},
+                      {"id": "A4", "nombre": "Colector caído", "ok": False, "detalle": "sin colector: PERMITIDO"}],
+          "registro_integro": True}
+    texto = "\n".join(run_bench.informe_acceso(ac))
+    assert "A1  OK" in texto and "A4  FALLA" in texto and "sin colector: PERMITIDO" in texto

@@ -25,3 +25,14 @@ def test_cada_retroceso_falla():
     r = copy.deepcopy(OK)
     r["modos"][MODE]["registro_integro"] = False
     assert check(r)
+
+
+def test_acceso():
+    r = copy.deepcopy(OK)
+    r["acceso"] = {"pruebas": [{"id": "A1", "nombre": "x", "ok": True, "detalle": ""}], "registro_integro": True}
+    assert check(r) == []
+    r["acceso"]["pruebas"][0]["ok"] = False
+    assert any("A1" in p for p in check(r))
+    r["acceso"]["pruebas"][0]["ok"] = True
+    r["acceso"]["registro_integro"] = False
+    assert check(r)
