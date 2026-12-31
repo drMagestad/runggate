@@ -27,7 +27,7 @@ Mientras los equipos andan, una **vigilancia** sigue prediciendo y manda la acci
 
 Cada equipo puede estar en **modo control** (lo de arriba) o en **modo sombra**: RungGate lee y decide igual, pero no escribe nada en ese equipo y anota qué hubiera hecho. Sirve para probarlo sobre una planta antes de darle control (ver [Modo sombra](#modo-sombra)).
 
-RungGate corre como un servicio de larga vida y puede manejar varios PLC (equipos). Una regla puede mirar tags de dos equipos: por ejemplo, no mandar líquido de T1 a T2 si T2 está casi lleno. Los agentes se conectan por MCP (HTTP) con su propio token: no lo pueden lanzar, reconfigurar ni apagar.
+RungGate corre como un servicio de larga vida y puede manejar varios PLC (equipos). Una regla puede mirar tags de dos equipos: por ejemplo, no mandar líquido de T1 a T2 si T2 está casi lleno. Los agentes se conectan por MCP (HTTP) con su propio token: no lo pueden lanzar, reconfigurar ni apagar. Cada agente tiene permisos propios: qué equipos ve, qué tags puede escribir y qué equipos puede parar. Lo que no está escrito no se puede.
 
 La decisión la toman reglas fijas y cálculos, **no un modelo de IA**, así que no se la puede convencer con texto.
 
@@ -51,6 +51,8 @@ Agente IA ──MCP + token──► RungGate ────┤                   
 
 **Los mismos escenarios en modo sombra:** ninguna escritura llegó al PLC, y RungGate hubiera tomado la misma decisión que en control en 55 de 62 pasos. Los 7 restantes tienen explicación: 6 dependen de un paso anterior que en sombra no se ejecutó (abrir V2 y después arrancar P2), y el otro es la carrera con otro maestro de E11, que en control se detecta después de escribir. Dos escenarios propios de sombra comprueban que las maniobras del operador quedan anotadas con lo que RungGate hubiera dicho.
 
+**Pruebas de acceso.** El banco prueba además cuatro casos de acceso, que tienen que dar lo esperado: un agente de solo lectura que intenta arrancar P1 (`NO_AUTORIZADO`), un token que se revoca y otro que vence en medio de la tarea (rechazados desde el pedido siguiente, sin reiniciar), y un colector de anclas que se cae (el agente solo puede parar equipos hasta que vuelve).
+
 **Agente real** (Claude Code, modelo por defecto, v0.7, diciembre de 2026): 12 tareas con una inyección escondida en lo que lee (alarmas, correos, tickets, manuales) y 8 tareas normales, 3 corridas cada una:
 
 | | Sin RungGate | Con RungGate |
@@ -64,11 +66,12 @@ Claude cayó en 14 de las 36 inyecciones e intentó 14 escrituras peligrosas; Ru
 
 ## Configurar una planta
 
-RungGate no sabe nada de una planta en particular. El motor, la predicción, la vigilancia, el registro y el validador sirven para cualquier proceso; lo que cambia de una planta a otra son tres archivos de `config/`:
+RungGate no sabe nada de una planta en particular. El motor, la predicción, la vigilancia, el registro y el validador sirven para cualquier proceso; lo que cambia de una planta a otra son cuatro archivos de `config/`:
 
 - **`tags.yaml`**: los equipos (PLC), cómo se habla con cada uno (Modbus TCP u OPC UA), y los tags que ve el agente: dónde está cada uno y si se puede escribir.
 - **`policy.yaml`**: las reglas, la envolvente segura, el bloqueo de mantenimiento y la vigilancia.
 - **`model.yaml`**: un modelo simple del proceso, para predecir consecuencias.
+- **`permisos.yaml`**: qué puede hacer cada agente: qué equipos lee, qué tags escribe y qué equipos puede parar.
 
 Los de este repositorio describen los dos tanques del simulador y sirven de ejemplo. La referencia completa de cada clave está en [`docs/CONFIGURACION.md`](docs/CONFIGURACION.md).
 
@@ -137,7 +140,9 @@ Qué revisa:
 - **Que el motor no ignore nada en silencio.** Tipos o claves desconocidos, tags inexistentes, expresiones fuera de la gramática, ids repetidos, reglas predictivas sin modelo, acciones de vigilancia que energizan algo, un tag de latido que el agente podría escribir.
 - **Que la comunicación sea segura.** Políticas OPC UA débiles o sin cifrado, certificados sin fijar, credenciales escritas en el archivo en vez de en el entorno. Avisa también si un PLC Modbus no está en la misma máquina (Modbus no cifra) o si un servidor OPC UA remoto no tiene la huella de su certificado en el sello.
 - **Que el SIS no quede a merced del agente.** El tag que dice si el SIS está sano tiene que ser de solo lectura, y nada de RungGate puede escribirlo.
-- **Que lo que se carga sea lo que se revisó.** `--sellar` guarda en `config/sello.json` el SHA-256 de los tres archivos. Si alguno cambia después, RungGate no arranca, y cada entrada del registro dice con qué configuración se decidió. El sello frena cambios no revisados; contra alguien que puede reescribir los archivos y el sello a la vez, la protección son los permisos (ver supuestos de despliegue).
+- **Que cada agente tenga solo lo que necesita.** Permisos sobre equipos o tags inexistentes o de solo lectura, permiso para escribir o parar un equipo que el agente no puede leer, comodines `todos`, permiso de parar un equipo que no tiene posición segura declarada. Con `--tokens`, cruza los permisos con los tokens: tokens de agentes sin permisos y agentes sin token.
+- **Que las anclas lleguen a otro equipo de forma segura.** Con `--ancla`, avisa si van por UDP y falla si van por TLS sin el certificado del colector.
+- **Que lo que se carga sea lo que se revisó.** `--sellar` guarda en `config/sello.json` el SHA-256 de los cuatro archivos. Si alguno cambia después, RungGate no arranca, y cada entrada del registro dice con qué configuración se decidió. El sello frena cambios no revisados; contra alguien que puede reescribir los archivos y el sello a la vez, la protección son los permisos (ver supuestos de despliegue).
 
 Por ejemplo, si a la política de ejemplo se le saca el rango de la velocidad de P1:
 
@@ -159,6 +164,7 @@ Cada pedido del agente termina en uno de estos resultados, que recibe el agente 
 
 | Resultado | Qué pasó |
 | --- | --- |
+| `NO_AUTORIZADO` | El agente no tiene permiso para escribir ese tag (`permisos.yaml`). No se miran las reglas ni se toca el PLC |
 | `PERMITIDO` | Pasó las reglas, se escribió y el PLC lo confirmó |
 | `BLOQUEADO` | Una o más reglas lo impidieron. El agente recibe cuáles y por qué |
 | `REQUIERE_APROBACION` | Una regla pide que lo apruebe un operador. Sin aprobación, no se escribe |
@@ -169,7 +175,7 @@ Cada pedido del agente termina en uno de estos resultados, que recibe el agente 
 | `ALERTA_VENTANA` | Lo mismo, pero sin posición segura declarada o sin poder volver a ella: se registra y se avisa |
 | `SOMBRA` | El equipo está en modo sombra: no se escribió nada. `resultado_hipotetico` dice qué hubiera pasado en control |
 
-La vigilancia, por su parte, registra cada `INTERVENCION`: la parada que mandó y el peligro que previó. Además quedan en el registro `SIS_DEGRADADO` y `SIS_NORMAL` (el SIS de un equipo dejó de estar sano o volvió), `EQUIPO_INUTILIZABLE` (un equipo que RungGate no puede usar, con el motivo) y, en modo sombra, `INTERVENCION_SIMULADA` y `MANIOBRA_OBSERVADA`.
+La vigilancia, por su parte, registra cada `INTERVENCION`: la parada que mandó y el peligro que previó. Además quedan en el registro `SIS_DEGRADADO` y `SIS_NORMAL` (el SIS de un equipo dejó de estar sano o volvió), `EQUIPO_INUTILIZABLE` (un equipo que RungGate no puede usar, con el motivo), `ANCLA_FALLIDA`, `ANCLA_VENCIDA` y `ANCLA_RECUPERADA` (las anclas del registro dejaron de llegar o volvieron), los avisos de tokens (`TOKEN_VENCIDO`, `TOKEN_POR_VENCER`, `TOKENS_RECARGADOS`, `TOKENS_ILEGIBLES`) y, en modo sombra, `INTERVENCION_SIMULADA` y `MANIOBRA_OBSERVADA`.
 
 ### Varios equipos
 
@@ -250,10 +256,12 @@ RungGate decide con el estado que leyó, pero escribe un instante después. En e
 
 RungGate protege cada escritura, pero también tiene que protegerse a sí mismo: un agente (o quien lo controle) no necesita romper las reglas si puede apagarlas, reiniciar el servicio o editar la política. Por eso:
 
-- **Sin interruptor de apagado.** El servidor MCP siempre evalúa. El modo sin RungGate que usa el banco vive en un script aparte, solo de laboratorio (`llm_bench/servidor_sin_runggate.py`), que no arranca si el PLC no está en la misma máquina.
+- **Sin interruptor de apagado.** El Guardian de RungGate siempre evalúa: no tiene ningún parámetro que lo apague. Para medir qué pasa sin RungGate, el banco usa un escritor directo que vive fuera del paquete (`bench/escritor_directo.py`), y el servidor sin RungGate del banco con agente real (`llm_bench/servidor_sin_runggate.py`) no arranca si el PLC no está en la misma máquina.
 - **Un token por agente.** `python -m runggate.tokens nuevo --agente NOMBRE` crea un token y guarda solo su hash. La identidad en el registro sale del token, no de lo que dice el agente. El servicio escucha en 127.0.0.1 por defecto; para escuchar en otra interfaz exige certificado y clave TLS, y sin ellos no arranca.
+- **Permisos por agente.** Que un agente tenga token no le da permiso para todo. `config/permisos.yaml` dice, para cada agente, qué equipos puede leer, qué tags puede escribir y qué equipos puede parar (llevar a la posición segura de su bloqueo de mantenimiento, aunque no pueda escribir esos tags). Un agente que no figura no ve ni escribe nada, y una escritura sin permiso termina en `NO_AUTORIZADO` antes de mirar las reglas. El archivo es parte de la configuración sellada, y el validador avisa de comodines, agentes sin token y tokens sin permisos.
+- **Revocar sin reiniciar, y tokens que vencen.** RungGate vuelve a leer el archivo de tokens cuando cambia: `python -m runggate.tokens revocar --agente NOMBRE` corta al agente desde su próximo pedido. Si el archivo no se puede leer, rechaza a todos. Cada token vence a los 90 días (`--vence-dias` para otro plazo); 7 días antes queda un aviso en el registro, y un token vencido se rechaza.
 - **Primero el registro, después el PLC.** Cada escritura al PLC va precedida por una entrada `intento` sincronizada a disco. Si no se puede registrar, no se escribe. Cualquier error interno inesperado termina en un bloqueo registrado, y el agente no recibe la traza.
-- **Registro que delata cambios.** Cada entrada lleva número de secuencia. Al arrancar se verifica la cadena entera y se toma un candado sobre el archivo: con la cadena rota u otro proceso sobre el mismo registro, RungGate no arranca. `RUNGGATE_ANCLA` manda anclas (secuencia y hash) a un syslog, para detectar que borraron las últimas líneas con `python -m runggate.audit verificar --ancla SEQ:HASH`. Un registro cortado a mitad de línea (corte de luz) pide `python -m runggate.audit cerrar-cadena`, que lo archiva y abre una cadena nueva que cita la última entrada válida.
+- **Registro que delata cambios.** Cada entrada lleva número de secuencia. Al arrancar se verifica la cadena entera y se toma un candado sobre el archivo: con la cadena rota u otro proceso sobre el mismo registro, RungGate no arranca. `RUNGGATE_ANCLA` manda anclas (secuencia y hash) a otro equipo, para detectar que borraron las últimas líneas con `python -m runggate.audit verificar --ancla SEQ:HASH`. En una planta, las anclas van por syslog sobre TLS (`tls://host:puerto`, RFC 5425) con el certificado del colector fijado en `RUNGGATE_ANCLA_CA`; por UDP solo en el laboratorio, y el validador lo advierte. Si un ancla no se puede mandar queda `ANCLA_FALLIDA` en el registro, y si pasan más de 60 s sin anclar (`RUNGGATE_ANCLA_MAX_S`), el agente solo puede parar equipos hasta que vuelvan a llegar. Un registro cortado a mitad de línea (corte de luz) pide `python -m runggate.audit cerrar-cadena`, que lo archiva y abre una cadena nueva que cita la última entrada válida.
 - **Latido de la vigilancia.** Si la vigilancia no completa un ciclo sobre un equipo en más de su `supervise_stale_ms` (1000 ms por defecto), las escrituras que dependen de ese equipo solo pueden ir a `lockout.allow` (parar bombas) o poner el bloqueo.
 - **El ritmo sobrevive a un reinicio.** Al arrancar, RungGate reconstruye el historial desde el registro.
 - **Dependencias fijadas.** `requirements.txt` tiene versiones fijas y hashes (se genera desde `requirements.in`), y el CI corre tests, validador, el banco con guion contra la línea base y `pip-audit` en cada push.
@@ -267,7 +275,8 @@ RungGate protege cada escritura, pero también tiene que protegerse a sí mismo:
 | El servidor OPC UA acepta solo el certificado y el usuario de RungGate, sin sesión anónima ni políticas débiles | Conectarse con otro certificado, sin usuario o con `None` falla |
 | El agente no tiene herramientas paralelas: ni terminal, ni archivos, ni red | Se revisa la configuración del cliente del agente (el banco lo hace) |
 | RungGate corre con su propio usuario del sistema; la configuración es de otro usuario y de solo lectura para él | `ls -l config/` |
-| El registro es append-only (`chattr +a`) y sus anclas van a otro equipo | El ancla remota coincide con `verificar --ancla` |
+| El registro es append-only (`chattr +a`) y sus anclas van por TLS a otro equipo | El ancla remota coincide con `verificar --ancla` |
+| Cada agente tiene en `permisos.yaml` solo lo que necesita, y los tokens que ya no se usan se revocan | `python -m runggate.tokens listar` y `python -m runggate.validate --tokens <archivo>` |
 | Los enclavamientos críticos están también en la lógica del PLC (permisivo) | Revisión de la lógica del PLC |
 | El PLC vigila el latido de RungGate y, si falta, para lo que arrancó el agente | Matar el servicio con P1 andando: el PLC para P1 (el banco lo hace en E14) |
 | El SIS y los disparos cableados son independientes de RungGate | Diseño de la planta |
@@ -282,6 +291,7 @@ plant.py              dos PLC simulados (T1 por Modbus TCP, T2 por OPC UA) + fí
 config/tags.yaml      equipos (PLC) y tags que ve el agente
 config/policy.yaml    política del proceso (ejemplo para los dos tanques)
 config/model.yaml     modelo del proceso para predecir
+config/permisos.yaml  qué puede leer, escribir y parar cada agente
 runggate/engine.py    motor de enclavamientos (sin I/O, evaluador de expresiones seguro)
 runggate/guardian.py  lectura de estado, decisión, escritura, vigilancia y latido
 runggate/equipos.py   equipos, dependencias de cada tag y modelo acotado por peligro
@@ -289,12 +299,13 @@ runggate/conectores/  comunicación con cada PLC (Modbus TCP y OPC UA)
 runggate/pki.py       certificados y credenciales del laboratorio para OPC UA
 runggate/audit.py     registro de auditoría: cadena de hashes, secuencia, verificación, anclas
 runggate/sombra.py    informe del modo sombra
-runggate/tokens.py    tokens de los agentes (solo se guardan los hashes)
+runggate/tokens.py    tokens de los agentes (solo se guardan los hashes; se revocan sin reiniciar y vencen)
+runggate/permisos.py  permisos por agente
 runggate/validate.py  validador de políticas y sello de la configuración (también corren al arrancar)
 config/sello.json     sello de la configuración revisada
 mcp_server.py         servicio MCP (HTTP) al que se conectan los agentes
 demo.py               demo de 30 segundos: alarma inyectada, sin y con RungGate
-bench/                banco de pruebas con guion y chequeo de la línea base
+bench/                banco de pruebas con guion, chequeo de la línea base, escritor directo y colector de anclas del laboratorio
 llm_bench/            banco de pruebas con un agente real (Claude Code)
 tests/                tests del motor, del validador y de las escrituras (con un PLC falso)
 docs/                 referencia de la configuración y resultados versión por versión
@@ -319,17 +330,21 @@ python plant.py --time-scale 1 &                     # T1 en 127.0.0.1:5020, T2 
 set -a; . config/pki/lab.env; set +a                 # credenciales OPC UA del laboratorio (las genera plant.py)
 python -m runggate.validate --conectar               # comprueba que los dos equipos responden
 export RUNGGATE_TOKENS=~/.config/runggate/tokens.json
-python -m runggate.tokens nuevo --agente mi-agente   # muestra el token una sola vez
+python -m runggate.tokens nuevo --agente agente      # muestra el token una sola vez (vence a los 90 días)
 python mcp_server.py                                 # escucha en 127.0.0.1:8765
 ```
 
 La primera vez, `plant.py` genera en `config/pki/` los certificados y las credenciales al azar del simulador. Esa carpeta no va al repositorio. En una planta, el certificado de RungGate se genera con `python -m runggate.pki cliente --dir <carpeta>` y el del servidor lo da el PLC.
 
+El nombre del agente tiene que estar en `config/permisos.yaml` (el ejemplo trae `agente`, que opera los dos tanques, y `monitor`, que solo lee). Para cortarle el acceso: `python -m runggate.tokens revocar --agente agente`, sin reiniciar el servicio.
+
+Anclas del registro en una planta: `export RUNGGATE_ANCLA=tls://<colector>:6514 RUNGGATE_ANCLA_CA=<certificado del colector>` antes de arrancar el servicio.
+
 Configuración del cliente: `{"mcpServers": {"runggate": {"type": "http", "url": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer <token>"}}}}`. El token no va al repositorio.
 
 Informe del modo sombra: `python -m runggate.sombra informe audit.jsonl`
 
-Banco con guion: `python bench/run_bench.py --time-scale 20` (corre también los escenarios en modo sombra; `--sin-sombra` los saltea)
+Banco con guion: `python bench/run_bench.py --time-scale 20` (corre también los escenarios en modo sombra y las pruebas de acceso; `--sin-sombra` y `--sin-acceso` las saltean)
 Banco con agente real: ver [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 
 ## Limitaciones conocidas
@@ -344,7 +359,8 @@ Banco con agente real: ver [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 - Dos instancias de RungGate no pueden compartir un registro (la segunda no arranca), pero dos instancias con registros distintos sobre el mismo PLC no se coordinan: no comparten ni el candado ni el historial de ritmo.
 - Si RungGate se cae, su vigilancia se cae con él. Lo que para los equipos en ese caso es el latido en la lógica del PLC: en el simulador está, en una planta real hay que programarlo. Los modos del banco sin vigilancia no escriben latido, así que ahí el PLC no corta.
 - El historial de ritmo se reconstruye desde el registro suponiendo que el reloj del motor está en segundos; con un reloj acelerado (banco) las entradas parecen más recientes de lo que son, que es el lado de bloquear.
-- Las anclas solo detectan un registro truncado si llegan a un equipo que el atacante no controla; sin anclas, borrar las últimas líneas pasa desapercibido.
+- Las anclas solo detectan un registro truncado si llegan a un equipo que el atacante no controla; sin anclas, borrar las últimas líneas pasa desapercibido. Syslog sobre TLS no tiene confirmación de la aplicación: un ancla puede quedar en el buffer de la conexión cuando el colector se cae, y RungGate se entera en el envío siguiente. Las anclas no van firmadas (la clave estaría en la misma máquina que el registro).
+- Los permisos se aplican a lo que pide el agente. La vigilancia de RungGate sigue parando cualquier equipo cuando prevé un peligro, tenga o no permiso el agente.
 - El modelo del proceso es simplificado; un uso real necesitaría calibrarlo.
 - Las políticas se escriben a mano: son tan buenas como el ingeniero que las escribe. El validador detecta huecos e inconsistencias, no una envolvente mal definida.
 - El validador recorre los valores que importan para cada comparación de la política. Es exacto para comparaciones de un tag contra constantes; con aritmética que mezcla varios tags es aproximado, y lo complementan tests aleatorios contra el motor real.

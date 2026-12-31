@@ -2,14 +2,15 @@
 
 *[Read in English](CONFIGURATION.md). Volver al [README](../README.es.md).*
 
-RungGate no sabe nada de una planta en particular: todo lo que sabe del proceso está en tres archivos de `config/`. Esta página describe cada clave de esos archivos y cada código que puede dar el validador. Para el recorrido general (cómo se escribe una política y en qué orden), ver la sección "Configurar una planta" del README.
+RungGate no sabe nada de una planta en particular: todo lo que sabe del proceso, y lo que puede hacer cada agente, está en cuatro archivos de `config/`. Esta página describe cada clave de esos archivos y cada código que puede dar el validador. Para el recorrido general (cómo se escribe una política y en qué orden), ver la sección "Configurar una planta" del README.
 
 | Archivo | Qué describe |
 | --- | --- |
 | `tags.yaml` | Los equipos (PLC) y los tags que ve el agente: dónde está cada uno y si se puede escribir |
 | `policy.yaml` | Las reglas, la envolvente segura, el bloqueo de mantenimiento y la vigilancia |
 | `model.yaml` | Un modelo simple del proceso, para predecir consecuencias |
-| `sello.json` | Los hashes de los tres archivos ya revisados (lo genera el validador, no se edita a mano) |
+| `permisos.yaml` | Qué equipos lee, qué tags escribe y qué equipos puede parar cada agente |
+| `sello.json` | Los hashes de los cuatro archivos ya revisados (lo genera el validador, no se edita a mano) |
 
 ## `tags.yaml`
 
@@ -142,6 +143,33 @@ Un modelo simple del proceso. No tiene que ser exacto: tiene que anticipar los p
 
 Para cada peligro, RungGate simula solo la parte del modelo que influye en él.
 
+## `permisos.yaml`
+
+Qué puede hacer cada agente. El token dice quién es; este archivo, qué puede hacer. Lo que no está escrito no se puede: un agente que no figura no lee ni escribe nada. Es parte de la configuración sellada.
+
+```yaml
+agentes:
+  agente:                  # el nombre con que se creó el token
+    leer: [T1, T2]
+    escribir:
+      T1: [P1_RUN, P2_RUN, V2_OPEN, MAINT_MODE, P1_SPEED, LEVEL_SP]
+      T2: [P3_RUN, V3_OPEN, MAINT_MODE_T2]
+    parar: [T1, T2]
+  monitor:
+    leer: [T1, T2]
+```
+
+| Clave | Qué es |
+| --- | --- |
+| `agentes` | Un mapa `NOMBRE: {...}`. El nombre es el del token: entre 1 y 64 caracteres, letras, números, `_`, `.` y `-` |
+| `leer` | Equipos cuyos tags ve el agente en `leer_planta` y `listar_tags` |
+| `escribir` | Por equipo, la lista de tags que puede escribir. Las reglas se aplican igual: el permiso solo dice que puede pedirlo. `todos` vale, pero el validador avisa, porque incluye los tags que se agreguen después |
+| `parar` | Equipos que puede llevar a su posición segura (lo que permite su bloqueo de mantenimiento, y poner el bloqueo) aunque no tenga esos tags en `escribir` |
+
+Una escritura sin permiso devuelve `NO_AUTORIZADO`, queda en el registro y no se miran las reglas. Un tag de solo lectura o inexistente sigue el camino de siempre: lo bloquean las reglas. La vigilancia de RungGate para equipos por su cuenta, sin mirar los permisos de ningún agente.
+
+**Tokens.** `python -m runggate.tokens nuevo --agente NOMBRE` crea el token (vence a los 90 días; `--vence-dias N` para otro plazo, hasta 3650). `listar` muestra cada agente con su vencimiento, y `revocar --agente NOMBRE` lo saca. RungGate vuelve a leer el archivo cuando cambia, así que la revocación vale desde el pedido siguiente. Si el archivo no se puede leer, rechaza a todos los agentes hasta que se arregle. 7 días antes del vencimiento queda `TOKEN_POR_VENCER` en el registro, y al vencer, `TOKEN_VENCIDO`.
+
 ## El validador
 
 ```bash
@@ -150,7 +178,9 @@ python -m runggate.validate --strict            # las advertencias también hace
 python -m runggate.validate --format json       # salida para otras herramientas
 python -m runggate.validate --sellar            # si no hay errores, escribe config/sello.json
 python -m runggate.validate --conectar          # además se conecta a cada equipo: certificados, credenciales, nodos y tipos
-python -m runggate.validate --tags T --policy P --model M   # otros archivos
+python -m runggate.validate --tags T --policy P --model M --permisos A   # otros archivos
+python -m runggate.validate --tokens ~/.config/runggate/tokens.json      # cruza permisos y tokens
+python -m runggate.validate --ancla tls://<colector>:6514 --ancla-ca <cert>   # revisa el destino de las anclas
 ```
 
 Código de salida: 0 sin errores, 1 advertencias con `--strict`, 2 errores. RungGate corre el mismo validador al arrancar y no arranca con errores ni con un sello que no coincide.
@@ -239,6 +269,34 @@ Cada hallazgo tiene un nivel: **ERROR** (la configuración no carga), **ADVERTEN
 | `SEAL-INVALID` | advertencia (error al arrancar) | El sello no se puede leer |
 | `SEAL-MISMATCH` | advertencia (error al arrancar) | Un archivo cambió después de sellarse |
 | `SEALED` | info | Con `--sellar`: se escribió el sello de la configuración recién validada |
+
+**Permisos y tokens**
+
+| Código | Nivel | Qué significa |
+| --- | --- | --- |
+| `PERMS-MISSING` | error | No hay `permisos.yaml`: sin él ningún agente puede hacer nada, así que RungGate no arranca |
+| `PERMS-INVALID` | error | El archivo no tiene la forma esperada (nombre de agente, claves, listas) |
+| `PERMS-UNKNOWN-EQUIPO` | error | Un permiso sobre un equipo que no existe |
+| `PERMS-UNKNOWN-TAG` | error | Un permiso de escritura sobre un tag que el equipo no tiene |
+| `PERMS-NOT-WRITABLE` | error | Un permiso de escritura sobre un tag de solo lectura |
+| `PERMS-NO-READ` | error | Puede escribir o parar un equipo que no puede leer: sin ver la planta no se opera |
+| `PERMS-WILDCARD` | advertencia | `escribir: {EQUIPO: todos}`: incluye también los tags que se agreguen después |
+| `PERMS-NO-SAFE` | advertencia | `parar` sobre un equipo sin posición segura declarada (`lockout.allow`): no le permite nada |
+| `PERMS-EMPTY` | advertencia | Un agente que no puede hacer nada |
+| `PERMS-TOKEN-SIN-PERMISOS` | advertencia | Con `--tokens`: un token de un agente que no figura en `permisos.yaml` (se autentica, pero no puede hacer nada) |
+| `PERMS-SIN-TOKEN` | info | Con `--tokens`: un agente con permisos que todavía no tiene token |
+| `TOKENS-INVALID` | error | Con `--tokens`: el archivo de tokens no se puede leer |
+
+**Anclas del registro** (con `--ancla`, o `RUNGGATE_ANCLA` en el entorno)
+
+| Código | Nivel | Qué significa |
+| --- | --- | --- |
+| `ANCHOR-INVALID` | error | El destino no se entiende. Para TLS: `tls://host:puerto` |
+| `ANCHOR-TLS-NO-CA` | error | Con `tls://` hace falta el certificado del colector (`--ancla-ca` o `RUNGGATE_ANCLA_CA`) |
+| `ANCHOR-CA-INVALID` | error | El certificado del colector no se puede leer |
+| `ANCHOR-UDP` | advertencia | Anclas por syslog UDP: no se sabe si llegan y no se autentica el origen. Solo para el laboratorio |
+| `ANCHOR-LOCAL` | info | Anclas al syslog de la misma máquina: quien la controle puede borrarlas también |
+| `ANCHOR-TLS` | info | Anclas por syslog sobre TLS al colector indicado |
 
 **Conexión** (solo con `--conectar`)
 

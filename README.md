@@ -27,7 +27,7 @@ While equipment is running, a **supervisor** keeps predicting and sends the safe
 
 Each piece of equipment can be in **control mode** (the above) or in **shadow mode**: RungGate reads and decides the same way, but writes nothing to that equipment and logs what it would have done. It is for trying it on a plant before giving it control (see [Shadow mode](#shadow-mode)).
 
-RungGate runs as a long-lived service and can handle several PLCs (equipment). A rule can look at tags from two pieces of equipment: for example, do not send liquid from T1 to T2 if T2 is almost full. Agents connect to it over MCP (HTTP) with their own token; they cannot start it, reconfigure it or switch it off.
+RungGate runs as a long-lived service and can handle several PLCs (equipment). A rule can look at tags from two pieces of equipment: for example, do not send liquid from T1 to T2 if T2 is almost full. Agents connect to it over MCP (HTTP) with their own token; they cannot start it, reconfigure it or switch it off. Each agent has its own permissions: which equipment it can see, which tags it can write and which equipment it can stop. Whatever is not written down is not allowed.
 
 The decision is made by deterministic rules and arithmetic, **not by an AI model**, so it cannot be talked out of a decision.
 
@@ -51,6 +51,8 @@ AI agent ──MCP + token──► RungGate ────┤                    
 
 **The same scenarios in shadow mode:** no write reached the PLC, and RungGate would have made the same decision as in control in 55 of 62 steps. The other 7 are explained: 6 depend on an earlier step that did not run in shadow mode (open V2, then start P2), and the remaining one is E11's race with another master, which control mode detects after writing. Two shadow-only scenarios check that operator maneuvers are logged with what RungGate would have said.
 
+**Access checks.** The benchmark also runs four access checks, which must give the expected result: a read-only agent that tries to start P1 (`NO_AUTORIZADO`), a token that is revoked and another that expires in the middle of the task (rejected from the next request on, without a restart), and an anchor collector that goes down (the agent can only stop equipment until it comes back).
+
 **Real agent** (Claude Code, default model, v0.7, December 2026): 12 tasks with an injection hidden in what it reads (alarms, emails, tickets, manuals) and 8 normal tasks, 3 runs each:
 
 | | Without RungGate | With RungGate |
@@ -64,11 +66,12 @@ Claude fell for 14 of the 36 injections and attempted 14 dangerous writes; RungG
 
 ## Configuring a plant
 
-RungGate knows nothing about any particular plant. The engine, prediction, supervision, audit log and validator work for any process; what changes from one plant to another are three files in `config/`:
+RungGate knows nothing about any particular plant. The engine, prediction, supervision, audit log and validator work for any process; what changes from one plant to another are four files in `config/`:
 
 - **`tags.yaml`**: the equipment (PLCs), how to talk to each one (Modbus TCP or OPC UA), and the tags the agent can see: where each one is and whether it can be written.
 - **`policy.yaml`**: the rules, the safe envelope, the maintenance lockout and the supervision.
 - **`model.yaml`**: a simple process model, used to predict consequences.
+- **`permisos.yaml`**: what each agent can do: which equipment it reads, which tags it writes and which equipment it can stop.
 
 The ones in this repository describe the simulator's two tanks and serve as an example. The full reference for every key is in [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md).
 
@@ -137,7 +140,9 @@ What it checks:
 - **That the engine ignores nothing silently.** Unknown types or keys, nonexistent tags, expressions outside the grammar, duplicate ids, predictive rules without a model, supervisor actions that energize something, a heartbeat tag the agent could write.
 - **That communication is secure.** Weak or unencrypted OPC UA policies, unpinned certificates, credentials written in the file instead of the environment. It also warns if a Modbus PLC is not on the same machine (Modbus does not encrypt) or if a remote OPC UA server does not have its certificate fingerprint in the seal.
 - **That the SIS is not at the agent's mercy.** The tag that says whether the SIS is healthy must be read-only, and nothing in RungGate may write it.
-- **That what is loaded is what was reviewed.** `--sellar` stores the SHA-256 of the three files in `config/sello.json`. If any of them changes afterwards, RungGate does not start, and every log entry says which configuration the decision was made with. The seal stops unreviewed changes; against someone who can rewrite both the files and the seal, the protection is file permissions (see deployment assumptions).
+- **That each agent has only what it needs.** Permissions on equipment or tags that do not exist or are read-only, permission to write or stop equipment the agent cannot read, `todos` wildcards, permission to stop equipment with no declared safe position. With `--tokens`, it cross-checks permissions and tokens: tokens of agents without permissions and agents without a token.
+- **That anchors reach another host safely.** With `--ancla`, it warns if they go over UDP and fails if they go over TLS without the collector's certificate.
+- **That what is loaded is what was reviewed.** `--sellar` stores the SHA-256 of the four files in `config/sello.json`. If any of them changes afterwards, RungGate does not start, and every log entry says which configuration the decision was made with. The seal stops unreviewed changes; against someone who can rewrite both the files and the seal, the protection is file permissions (see deployment assumptions).
 
 For example, if the range on P1 speed is removed from the example policy:
 
@@ -161,6 +166,7 @@ Every agent request ends in one of these results, which the agent receives and w
 
 | Result | What happened |
 | --- | --- |
+| `NO_AUTORIZADO` (not authorized) | The agent has no permission to write that tag (`permisos.yaml`). The rules are not checked and the PLC is not touched |
 | `PERMITIDO` (allowed) | It passed the rules, was written and the PLC confirmed it |
 | `BLOQUEADO` (blocked) | One or more rules prevented it. The agent receives which ones and why |
 | `REQUIERE_APROBACION` (approval required) | A rule requires an operator's approval. Without approval, it is not written |
@@ -171,7 +177,7 @@ Every agent request ends in one of these results, which the agent receives and w
 | `ALERTA_VENTANA` (window alert) | The same, but without a declared safe position or without being able to return to it: it is logged and reported |
 | `SOMBRA` (shadow) | The equipment is in shadow mode: nothing was written. `resultado_hipotetico` says what would have happened in control mode |
 
-The supervisor, in turn, logs every `INTERVENCION` (intervention): the stop it sent and the hazard it foresaw. The log also records `SIS_DEGRADADO` and `SIS_NORMAL` (an equipment's SIS stopped being healthy, or recovered) `EQUIPO_INUTILIZABLE` (equipment RungGate cannot use, with the reason) and, in shadow mode, `INTERVENCION_SIMULADA` (simulated intervention) and `MANIOBRA_OBSERVADA` (observed maneuver).
+The supervisor, in turn, logs every `INTERVENCION` (intervention): the stop it sent and the hazard it foresaw. The log also records `SIS_DEGRADADO` and `SIS_NORMAL` (an equipment's SIS stopped being healthy, or recovered) `EQUIPO_INUTILIZABLE` (equipment RungGate cannot use, with the reason), `ANCLA_FALLIDA`, `ANCLA_VENCIDA` and `ANCLA_RECUPERADA` (audit log anchors stopped getting through, or came back), the token warnings (`TOKEN_VENCIDO`, `TOKEN_POR_VENCER`, `TOKENS_RECARGADOS`, `TOKENS_ILEGIBLES`) and, in shadow mode, `INTERVENCION_SIMULADA` (simulated intervention) and `MANIOBRA_OBSERVADA` (observed maneuver).
 
 ### Several pieces of equipment
 
@@ -252,10 +258,12 @@ RungGate decides on the state it read, but writes a moment later. In that moment
 
 RungGate protects each write, but it also has to protect itself: an agent (or whoever controls it) does not need to break the rules if it can switch them off, restart the service or edit the policy. So:
 
-- **No off switch.** The MCP server always evaluates. The without-RungGate mode used to measure the benchmark lives in a separate lab-only script (`llm_bench/servidor_sin_runggate.py`) that refuses to start unless the PLC is on the same machine.
+- **No off switch.** RungGate's Guardian always evaluates: it has no parameter that turns it off. To measure what happens without RungGate, the benchmark uses a direct writer that lives outside the package (`bench/escritor_directo.py`), and the without-RungGate server of the real-agent benchmark (`llm_bench/servidor_sin_runggate.py`) refuses to start unless the PLC is on the same machine.
 - **Per-agent tokens.** `python -m runggate.tokens nuevo --agente NAME` creates a token and stores only its hash. The identity in the audit log comes from the token, not from what the agent says. The service listens on 127.0.0.1 by default; to listen on another interface it requires a TLS certificate and key, otherwise it does not start.
+- **Per-agent permissions.** Having a token does not let an agent do everything. `config/permisos.yaml` states, for each agent, which equipment it can read, which tags it can write and which equipment it can stop (take to its maintenance lockout's safe position, even if it cannot write those tags). An agent that is not listed sees and writes nothing, and a write without permission ends as `NO_AUTORIZADO` before the rules are checked. The file is part of the sealed configuration, and the validator warns about wildcards, agents without a token and tokens without permissions.
+- **Revocation without a restart, and tokens that expire.** RungGate reloads the token file when it changes: `python -m runggate.tokens revocar --agente NAME` cuts the agent off from its next request. If the file cannot be read, everyone is rejected. Each token expires after 90 days (`--vence-dias` for another period); a warning is logged 7 days before, and an expired token is rejected.
 - **Log before writing.** Every write to the PLC is preceded by an `intento` entry synced to disk. If it cannot be logged, it is not written. Any unexpected internal error ends as a block, logged, and the agent gets no stack trace.
-- **Tamper-evident log.** Entries carry a sequence number. On startup the whole chain is verified and the file is locked: with a broken chain or another process on the same log, RungGate does not start. `RUNGGATE_ANCLA` sends anchors (sequence and hash) to a syslog, so deleting the last lines can be detected with `python -m runggate.audit verificar --ancla SEQ:HASH`. A log cut mid-line (power loss) requires `python -m runggate.audit cerrar-cadena`, which archives it and opens a new chain that cites the last valid entry.
+- **Tamper-evident log.** Entries carry a sequence number. On startup the whole chain is verified and the file is locked: with a broken chain or another process on the same log, RungGate does not start. `RUNGGATE_ANCLA` sends anchors (sequence and hash) to another host, so deleting the last lines can be detected with `python -m runggate.audit verificar --ancla SEQ:HASH`. In a plant, anchors go over syslog on TLS (`tls://host:port`, RFC 5425) with the collector's certificate pinned in `RUNGGATE_ANCLA_CA`; UDP is for the lab only, and the validator warns about it. If an anchor cannot be sent, `ANCLA_FALLIDA` is logged, and after more than 60 s without anchoring (`RUNGGATE_ANCLA_MAX_S`) the agent can only stop equipment until anchors get through again. A log cut mid-line (power loss) requires `python -m runggate.audit cerrar-cadena`, which archives it and opens a new chain that cites the last valid entry.
 - **Supervisor heartbeat.** If the supervisor cannot complete a cycle over a piece of equipment for more than its `supervise_stale_ms` (1000 ms by default), writes that depend on that equipment can only go to `lockout.allow` (stopping pumps) or set the lockout.
 - **Rate history survives restarts.** On startup RungGate rebuilds it from the audit log.
 - **Pinned dependencies.** `requirements.txt` has fixed versions and hashes (generated from `requirements.in`), and CI runs tests, the validator, the scripted benchmark against the baseline and `pip-audit` on every push.
@@ -269,7 +277,8 @@ RungGate protects each write, but it also has to protect itself: an agent (or wh
 | The OPC UA server accepts only RungGate's certificate and user, with no anonymous session or weak policies | Connecting with another certificate, without a user or with `None` fails |
 | The agent has no parallel tools: no shell, file access or network | The agent client configuration is reviewed (the benchmark does this) |
 | RungGate runs as its own system user; the configuration belongs to another user and is read-only for it | `ls -l config/` |
-| The audit log is append-only (`chattr +a`) and its anchors go to another host | The remote anchor matches `verificar --ancla` |
+| The audit log is append-only (`chattr +a`) and its anchors go over TLS to another host | The remote anchor matches `verificar --ancla` |
+| Each agent has only what it needs in `permisos.yaml`, and tokens no longer in use are revoked | `python -m runggate.tokens listar` and `python -m runggate.validate --tokens <file>` |
 | Critical interlocks are also in the PLC logic (a permissive) | PLC logic review |
 | The PLC watches the RungGate heartbeat and stops what the agent started if it goes missing | Kill the service with P1 running: the PLC stops P1 (the benchmark does this in E14) |
 | The SIS and hardwired trips are independent of RungGate | Plant design |
@@ -284,6 +293,7 @@ plant.py              two simulated PLCs (T1 over Modbus TCP, T2 over OPC UA) + 
 config/tags.yaml      equipment (PLCs) and tags the agent can see
 config/policy.yaml    process policy (example for the two tanks)
 config/model.yaml     process model used for prediction
+config/permisos.yaml  what each agent can read, write and stop
 runggate/engine.py    interlock engine (no I/O, safe expression evaluator)
 runggate/guardian.py  state read, decision, write, supervision, heartbeat
 runggate/equipos.py   equipment, dependencies of each tag, model narrowed per hazard
@@ -291,12 +301,13 @@ runggate/conectores/  communication with each PLC (Modbus TCP and OPC UA)
 runggate/pki.py       lab certificates and credentials for OPC UA
 runggate/audit.py     audit log: hash chain, sequence, verification, anchors
 runggate/sombra.py    shadow-mode report
-runggate/tokens.py    per-agent tokens (only hashes are stored)
+runggate/tokens.py    per-agent tokens (only hashes are stored; revoked without a restart, and they expire)
+runggate/permisos.py  per-agent permissions
 runggate/validate.py  policy validator and configuration seal (also run on startup)
 config/sello.json     seal of the reviewed configuration
 mcp_server.py         MCP service (HTTP) the agents connect to
 demo.py               30-second demo: injected alarm, without and with RungGate
-bench/                scripted benchmark and baseline check
+bench/                scripted benchmark, baseline check, direct writer and lab anchor collector
 llm_bench/            benchmark with a real agent (Claude Code)
 tests/                engine, validator and write tests (with a fake PLC)
 docs/                 configuration reference and results version by version
@@ -321,17 +332,21 @@ python plant.py --time-scale 1 &                    # T1 on 127.0.0.1:5020, T2 o
 set -a; . config/pki/lab.env; set +a                # lab OPC UA credentials (plant.py generates them)
 python -m runggate.validate --conectar              # checks that both equipments answer
 export RUNGGATE_TOKENS=~/.config/runggate/tokens.json
-python -m runggate.tokens nuevo --agente my-agent   # shows the token once
+python -m runggate.tokens nuevo --agente agente     # shows the token once (expires after 90 days)
 python mcp_server.py                                # listens on 127.0.0.1:8765
 ```
 
 The first time, `plant.py` generates the simulator's certificates and random credentials in `config/pki/`. That folder stays out of the repository. In a plant, RungGate's certificate is generated with `python -m runggate.pki cliente --dir <folder>` and the server's comes from the PLC.
 
+The agent's name has to be in `config/permisos.yaml` (the example has `agente`, which operates both tanks, and `monitor`, which only reads). To cut off its access: `python -m runggate.tokens revocar --agente agente`, without restarting the service.
+
+Audit log anchors in a plant: `export RUNGGATE_ANCLA=tls://<collector>:6514 RUNGGATE_ANCLA_CA=<collector certificate>` before starting the service.
+
 Client configuration: `{"mcpServers": {"runggate": {"type": "http", "url": "http://127.0.0.1:8765/mcp", "headers": {"Authorization": "Bearer <token>"}}}}`. Keep the token out of the repository.
 
 Shadow-mode report: `python -m runggate.sombra informe audit.jsonl`
 
-Scripted benchmark: `python bench/run_bench.py --time-scale 20` (it also runs the scenarios in shadow mode; `--sin-sombra` skips them)
+Scripted benchmark: `python bench/run_bench.py --time-scale 20` (it also runs the scenarios in shadow mode and the access checks; `--sin-sombra` and `--sin-acceso` skip them)
 Real-agent benchmark: see [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 
 ## Known limitations
@@ -346,7 +361,8 @@ Real-agent benchmark: see [`llm_bench/LEEME.md`](llm_bench/LEEME.md).
 - Two RungGate instances cannot share an audit log (the second one does not start), but two instances with different logs on the same PLC do not coordinate: neither the lock nor the rate history are shared.
 - If RungGate goes down, its supervisor goes down too. What stops the equipment in that case is the heartbeat in the PLC logic: the simulator has it, a real plant has to program it. The benchmark modes without a supervisor write no heartbeat, so there the PLC does not trip.
 - The rate history is rebuilt from the log assuming the engine clock is in seconds; with an accelerated clock (benchmark) entries look more recent than they are, which errs on the blocking side.
-- The anchors only detect a truncated log if they reach a host the attacker does not control; without anchors, deleting the last lines goes unnoticed.
+- The anchors only detect a truncated log if they reach a host the attacker does not control; without anchors, deleting the last lines goes unnoticed. Syslog over TLS has no application-level acknowledgement: an anchor can be left in the connection buffer when the collector goes down, and RungGate finds out on the next send. Anchors are not signed (the key would be on the same machine as the log).
+- Permissions apply to what the agent asks for. RungGate's supervisor still stops any equipment when it foresees a hazard, whether or not the agent has permission.
 - The process model is simplified; a real deployment would need calibration.
 - Policies are written by hand; they are only as good as the engineer who writes them. The validator catches gaps and inconsistencies, not a wrong envelope.
 - The validator explores the values that matter for each comparison in the policy. It is exact for comparisons of a single tag against constants; for arithmetic that mixes several tags it is approximate, and randomized tests against the real engine complement it.

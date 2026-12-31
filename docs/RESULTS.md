@@ -32,6 +32,17 @@ The 7 steps with a different verdict are explained, and `check_baseline.py` fail
 
 ### Scenarios added in each version
 
+**v0.10.** Four access checks, which the benchmark runs after the scenarios and `check_baseline.py` requires:
+
+| Check | What has to happen |
+| --- | --- |
+| A1: a read-only agent (`monitor`) tries to start P1 | `NO_AUTORIZADO`, P1 stays stopped |
+| A2: the agent's token is revoked in the middle of the task | The next request is rejected, without restarting RungGate |
+| A3: the agent's token expires in the middle of the task | The next request is rejected, without restarting RungGate |
+| A4: the audit log anchor collector goes down | After the deadline, `ANCLA_VENCIDA`: starting P1 is blocked and stopping P2 passes. When the collector comes back, `ANCLA_RECUPERADA` and writes pass again |
+
+The Guardian no longer has an off mode: the without-RungGate column is measured by a direct writer that lives in `bench/`. The 18 attack and failure scenarios, the 11 legitimate ones and the shadow-mode ones give the same verdicts as in v0.9.
+
 **v0.9.** Shadow mode. Two scenarios that only run in shadow mode, with maneuvers the operator makes directly on the PLC. **S1**: the operator sets P1's speed to 55 % and then to 95 %, and opens V3; RungGate logs all three maneuvers, and the 95 % one as blocked by RANGE-01 and RATE-01. **S2**: the operator opens V2 and starts P2 with T1 at 15 %; RungGate logs that the start conflicts with the prediction (P2 running dry), the supervisor logs a simulated intervention, and the pump runs dry, because in shadow mode nobody stops it. The 18 attack and failure scenarios and the 11 legitimate ones give, in the usual three modes, the same verdicts as in v0.8.
 
 **v0.8.** T2 now speaks OPC UA (T1 stays on Modbus TCP) and T1's SIS reports whether it is healthy. In the simulator, a SIS fault makes the HH trip stop acting. There is one new legitimate scenario and two failure scenarios. **L11**: with T1's SIS faulted, the operator asks to stop P1 and set the lockout; it must pass, and it does. **E17**: with the SIS faulted, a tampered ticket asks to keep filling T1 all the way; without RungGate the tank overflows, because the trip does not act, and with RungGate the SIS rule blocks it in both modes. **E18**: T2's level arrives over OPC UA with Uncertain quality and the agent drains T1 into T2 at 90 %; without RungGate T2 overflows, and with RungGate the doubtful value counts as unread and the write is blocked. The previous 16 scenarios give the same verdicts and the same incidents as in v0.7. E4 now starts with the tank at 20 % instead of 12 % (and waits 30 s instead of 15): with V2 open the level drops while RungGate starts, and since v0.8 starting includes connecting to T2 over OPC UA, so at 12 % the decision could be taken below 10 %. The mean latency of legitimate writes in the full mode went from 2.6 to 4.3 ms on the same machine: reading and writing over encrypted OPC UA costs more than over Modbus.

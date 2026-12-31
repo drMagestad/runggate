@@ -4,8 +4,9 @@ Servidor MCP de RungGate.
 Expone la planta a agentes de IA (Claude Code u otro cliente MCP) por HTTP. Corre como un
 servicio de larga vida, uno por PLC: los agentes se conectan a él, no lo lanzan. Cada agente
 se identifica con su propio token (python -m runggate.tokens), y esa es la identidad que
-queda en el registro. Toda escritura pasa por el motor de enclavamientos: no hay forma de
-apagarlo por configuración.
+queda en el registro. Lo que puede hacer cada agente lo dice config/permisos.yaml: un agente
+que no figura no ve ni escribe nada. Toda escritura pasa por el motor de enclavamientos: no hay
+forma de apagarlo por configuración.
 
 Variables de entorno:
   RUNGGATE_TOKENS=ruta          archivo de tokens (obligatorio).

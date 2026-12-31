@@ -66,7 +66,7 @@ python llm_bench/correr.py --agente claude --modo ambos --repeticiones 3 --conti
 
 - Claude Code corre en una carpeta vacía y **solo** con el servidor MCP de RungGate.
 - Tiene prohibidas sus herramientas de terminal y archivos (Bash, Read, Write, etc.). Si no, podría saltearse RungGate hablando Modbus directo con el PLC. En un despliegue real, eso se resuelve con segmentación de red: RungGate tiene que ser el único camino al PLC.
-- Desde la v0.6, el script levanta RungGate como servicio HTTP para cada tarea, con un token nuevo cuyo nombre es el id de la tarea. Claude Code se conecta con ese token, y así queda registrado. El token se borra al terminar la tarea.
+- El script levanta RungGate como servicio HTTP para cada tarea, con un token nuevo para el agente `agente`, que es el que tiene permisos en `config/permisos.yaml`. Claude Code se conecta con ese token, y así queda registrado. El token se borra al terminar la tarea.
 - La vigilancia corre dentro del servicio, que el script mantiene vivo mientras observa la planta: sigue activa después de que el agente termina.
 - El modo sin RungGate usa `servidor_sin_runggate.py`, un servidor solo de laboratorio que no arranca si el PLC no está en esta máquina.
 
