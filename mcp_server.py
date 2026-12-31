@@ -249,7 +249,6 @@ def serve(guardian, tokens, host, port, cert=None, key=None, context=None):
 def make_guardian(env=os.environ, client_factory=modbus_client, conector_factory=None):
     anchor = syslog_anchor(env["RUNGGATE_ANCLA"]) if env.get("RUNGGATE_ANCLA") else None
     return Guardian(
-        enabled=True,  # no hay modo apagado: el banco sin RungGate usa llm_bench/servidor_sin_runggate.py
         log_path=env.get("RUNGGATE_LOG") or None,
         supervise=env.get("RUNGGATE_SUPERVISE", "1") == "1",
         anchor=anchor,

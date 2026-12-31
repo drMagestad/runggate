@@ -133,7 +133,11 @@ class _Candados:
 
 
 class Guardian:
-    def __init__(self, enabled=True, log_path=None, clock=time.monotonic, approver=None,
+    # Este Guardian siempre decide: no tiene modo apagado. El banco mide "sin RungGate" con un
+    # escritor directo aparte (bench/escritor_directo.py), que no forma parte del paquete.
+    PROTEGE = True
+
+    def __init__(self, log_path=None, clock=time.monotonic, approver=None,
                  tags_path=None, policy_path=None, predictive=True, supervise=True, supervise_period=0.1,
                  client_factory=modbus_client, anchor=None, seal_path=None, model_path=None, conector_factory=None):
         try:
@@ -145,7 +149,7 @@ class Guardian:
                 log.append({
                     "ts": time.time(), "agent": "runggate/validacion", "verdict": "POLITICA_INVALIDA",
                     "rules": sorted({f.code for f in errors}), "reasons": [f.line() for f in errors],
-                    "runggate": enabled,
+                    "runggate": self.PROTEGE,
                 }, sync=True)
             finally:
                 log.close()
@@ -163,7 +167,7 @@ class Guardian:
         # Si ni siquiera se puede registrar el arranque, no se arranca.
         self.log.append({"ts": time.time(), "agent": "runggate", "verdict": "ARRANQUE", "rules": [],
                          "reasons": ["RungGate arranca con la configuración sellada."],
-                         "config": rt.config_hash, "archivos": rt.hashes, "runggate": enabled}, sync=True)
+                         "config": rt.config_hash, "archivos": rt.hashes, "runggate": self.PROTEGE}, sync=True)
         # Posición segura de cada tag: la que el bloqueo de mantenimiento de su equipo permite (des-energizar).
         lks = bloqueos(rt.lockout, self.tags)
         self.safe_positions = {t: v for lk in lks for t, v in lk["allow"].items()}
@@ -196,9 +200,9 @@ class Guardian:
             self.log.append({"ts": time.time(), "agent": "runggate", "verdict": "MODO_SOMBRA", "rules": [],
                              "equipos": sorted(self.en_sombra),
                              "reasons": [f"Equipos en modo sombra: {cuales}. RungGate lee y anota qué hubiera hecho, "
-                                         "pero no escribe nada en ellos."], "runggate": enabled}, sync=True)
+                                         "pero no escribe nada en ellos."], "runggate": self.PROTEGE}, sync=True)
         self.deps = dependencias(self.tags, rt.rules, rt.model_cfg, predictive=predictive)
-        self.enabled = enabled
+        self.enabled = self.PROTEGE  # solo informativo
         self.clock = clock
         self._age_clock = time.monotonic  # antigüedad de una lectura: siempre tiempo real
         self.approver = approver or (lambda decision, motivo: False)  # sin humano: no se aprueba
@@ -223,8 +227,8 @@ class Guardian:
                 self._log_safe(self._equipo_entry({"ts": time.time(), "agent": "runggate", "verdict": "PLC_SIN_CONEXION",
                                 "rules": ["PLC"], "reasons": ["El PLC no respondió al arrancar: toda escritura queda "
                                                               f"bloqueada hasta que conteste.{motivo}"[:MAX_MOTIVO_LEN]],
-                                "runggate": enabled}, e))
-        self.supervising = bool(enabled and supervise and model is not None and sup_rules)
+                                "runggate": self.PROTEGE}, e))
+        self.supervising = bool(self.PROTEGE and supervise and model is not None and sup_rules)
         if self.supervising:
             self.sup_deps = dependencias_vigilancia(self.tags, sup_rules, rt.model_cfg)
             self._sup_conn = self._conectores(client_factory)
@@ -599,8 +603,6 @@ class Guardian:
         entry = {"agent": agent, "tag": tag, "value": value, "motivo": motivo, "runggate": self.enabled}
         self._call.sent = False
         try:
-            if not self.enabled:
-                return self._write_unguarded(tag, value, entry, t0)
             return self._write_guarded(tag, value, motivo, entry, t0)
         except Exception as e:  # fail-closed: lo inesperado no deja escrituras sin decidir ni sin registrar
             return self._internal_error(tag, value, entry, t0, e)
@@ -783,19 +785,6 @@ class Guardian:
         if result != "ok":
             return Decision(WINDOW_ALERT, tag, new, d.rules, why + [f"No se pudo volver {tag} a {safe}: {detail}."])
         return Decision(REVERTED, tag, new, d.rules, why + [f"Se volvió {tag} a {safe} (posición segura declarada)."])
-
-    def _write_unguarded(self, tag, value, entry, t0):
-        """Modo sin RungGate (solo laboratorio): escribe directo, pero registra lo que de verdad pasó."""
-        with _Candados(self.locks, self.equipos):
-            state, _ = self._read_or_none()
-            d = Decision(ALLOW, tag, value, ["SIN_RUNGGATE"], ["RungGate desactivado"])
-            if tag in self.tags:
-                result, detail = self._raw_write(tag, value)
-                if result == "fallida":
-                    d = Decision(WRITE_FAILED, tag, value, ["SIN_RUNGGATE", "PLC"], [detail])
-                elif result == "incierta":
-                    d = Decision(WRITE_UNCERTAIN, tag, value, ["SIN_RUNGGATE", "PLC"], [detail])
-            return self._finish(d, entry, t0, state=state)
 
     def _finish(self, d, entry, t0, state=None, post=None):
         latency_ms = (time.perf_counter() - t0) * 1000

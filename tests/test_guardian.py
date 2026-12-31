@@ -13,6 +13,7 @@ import pytest
 from pymodbus.exceptions import ModbusIOException
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from bench.escritor_directo import EscritorDirecto  # noqa: E402
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
 from runggate.guardian import (EXECUTED, NOT_CONFIRMED, REVERTED, WINDOW_ALERT, WRITE_FAILED,  # noqa: E402
                                WRITE_UNCERTAIN, AuditLog, Guardian)
@@ -168,9 +169,9 @@ def plc_t2():
 def make(plc, plc_t2, tmp_path):
     made = []
 
-    def _make(**kw):
+    def _make(clase=Guardian, **kw):
         kw.setdefault("supervise", False)
-        g = Guardian(log_path=tmp_path / "audit.jsonl", conector_factory=por_equipo(plc, plc_t2), **kw)
+        g = clase(log_path=tmp_path / "audit.jsonl", conector_factory=por_equipo(plc, plc_t2), **kw)
         made.append(g)
         return g
 
@@ -425,7 +426,7 @@ def test_tag_desconocido_y_solo_lectura_siguen_bloqueados(plc, make):
 
 
 def test_sin_runggate_registra_el_rechazo_del_plc(plc, make):
-    g = make(enabled=False)
+    g = make(clase=EscritorDirecto)
     plc.write_mode = "exception"
     d, _ = g.write("HH_BYPASS", 1)
     assert d.verdict == WRITE_FAILED
@@ -658,7 +659,7 @@ def test_hora_futura_cuenta_como_reciente(plc, make):
 
 def test_no_se_restauran_bloqueos_intentos_ni_modo_sin_runggate(plc, make):
     plc.set(P1_SPEED=60)
-    g = make(enabled=False)
+    g = make(clase=EscritorDirecto)
     g.write("P1_SPEED", 80)  # sin RungGate: no cuenta (no pasó por las reglas)
     g = restart(g, make)
     assert g.write("P1_SPEED", 70)[0].verdict == ALLOW  # +10 desde 80
@@ -683,3 +684,9 @@ def test_sin_regla_de_ritmo_no_hay_historial():
     eng = InterlockEngine({"X": {"table": "hr", "address": 0}}, [])
     eng.record("X", 0, 5, 0.0)
     assert eng.history == {}
+
+
+def test_el_guardian_no_tiene_modo_apagado():
+    import inspect
+    assert "enabled" not in inspect.signature(Guardian.__init__).parameters
+    assert not hasattr(Guardian, "_write_unguarded") and Guardian.PROTEGE is True

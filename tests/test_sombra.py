@@ -12,6 +12,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
+from bench.escritor_directo import EscritorDirecto  # noqa: E402
 from runggate import sombra  # noqa: E402
 from runggate.conectores import SoloLectura  # noqa: E402
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
@@ -63,11 +64,11 @@ def t2():
 def make(t1, t2, tmp_path):
     made = []
 
-    def _make(sombra_en=("T1",), **kw):
+    def _make(sombra_en=("T1",), clase=Guardian, **kw):
         paths = sellar(tmp_path, *cfg(sombra_en))
         kw.setdefault("supervise", False)
         kw.setdefault("conector_factory", por_equipo(t1, t2))
-        g = Guardian(log_path=tmp_path / "audit.jsonl", tags_path=paths["tags"], policy_path=paths["policy"],
+        g = clase(log_path=tmp_path / "audit.jsonl", tags_path=paths["tags"], policy_path=paths["policy"],
                      model_path=paths["model"], **kw)
         made.append(g)
         return g
@@ -177,7 +178,7 @@ def test_solo_lectura_no_llega_al_protocolo(t1):
 
 
 def test_sin_runggate_tampoco_escribe_en_un_equipo_en_sombra(t1, make):
-    g = make(enabled=False)
+    g = make(clase=EscritorDirecto)
     d = g.write("P1_RUN", 1)[0]
     assert d.verdict == "ESCRITURA_FALLIDA" and t1.writes == []
 

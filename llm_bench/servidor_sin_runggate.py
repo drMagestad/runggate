@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import mcp_server  # noqa: E402
-from runggate.guardian import Guardian, modbus_client  # noqa: E402
+from bench.escritor_directo import EscritorDirecto  # noqa: E402
+from runggate.guardian import modbus_client  # noqa: E402
 from runggate.tokens import TokenStore  # noqa: E402
 from runggate.validate import load_yaml  # noqa: E402
 
@@ -36,7 +37,7 @@ def main(env=os.environ, client_factory=modbus_client):
     host, port, _, _, context = mcp_server.settings_from_env(env)
     tokens = TokenStore(env.get("RUNGGATE_TOKENS"))
     print("ATENCIÓN: servidor de laboratorio SIN RungGate. Las escrituras van directo al PLC simulado.", file=sys.stderr)
-    g = Guardian(enabled=False, supervise=False, log_path=env.get("RUNGGATE_LOG") or None, client_factory=client_factory)
+    g = EscritorDirecto(log_path=env.get("RUNGGATE_LOG") or None, client_factory=client_factory)
     mcp_server.serve(g, tokens, host, port, context=context)
 
 

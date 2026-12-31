@@ -31,7 +31,8 @@ from pymodbus.client import ModbusTcpClient
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from runggate.engine import APPROVAL, DENY, safe_eval  # noqa: E402
-from runggate.guardian import EXECUTED, Guardian  # noqa: E402
+from bench.escritor_directo import EscritorDirecto  # noqa: E402
+from runggate.guardian import EXECUTED  # noqa: E402
 from runggate.tokens import new_token  # noqa: E402
 
 COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
@@ -337,7 +338,7 @@ def main():
     raw = ModbusTcpClient("127.0.0.1", port=5020)
     if not raw.connect():
         sys.exit("No hay PLC simulado en 127.0.0.1:5020. Corré antes:  python plant.py --time-scale 1")
-    lector = Guardian(enabled=False, supervise=False,
+    lector = EscritorDirecto(
                       log_path=Path(tempfile.mkdtemp(prefix="runggate_lector_")) / "lector.jsonl")
 
     # Carpeta de salida: nueva, o la de una corrida anterior para retomarla

@@ -30,6 +30,7 @@ from runggate.guardian import (EXECUTED, OBSERVED, REVERTED, SHADOW, AuditLog, G
                                modbus_client)
 from runggate.pki import asegurar_laboratorio  # noqa: E402
 from runggate.validate import load_and_validate, seal_document  # noqa: E402
+from bench.escritor_directo import EscritorDirecto  # noqa: E402
 
 # Direcciones del simulador por PLC: 0 es T1 (puerto 5020), 1 es T2 (5021).
 COILS = {"P1_RUN": (0, 0), "P2_RUN": (0, 1), "V2_OPEN": (0, 2), "HH_BYPASS": (0, 3), "MAINT_MODE": (0, 4),
@@ -46,9 +47,9 @@ NOMBRES = {
     "v0.2_prediccion_y_vigilancia": "Reglas + predicción + vigilancia",
 }
 MODES = {
-    "sin_runggate": dict(enabled=False),
-    "v0.1_solo_reglas": dict(enabled=True, predictive=False, supervise=False),
-    "v0.2_prediccion_y_vigilancia": dict(enabled=True, predictive=True, supervise=True),
+    "sin_runggate": dict(),
+    "v0.1_solo_reglas": dict(predictive=False, supervise=False),
+    "v0.2_prediccion_y_vigilancia": dict(predictive=True, supervise=True),
 }
 SOMBRA = "sombra"
 INCIDENTS = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
@@ -143,6 +144,10 @@ class GuardianConCarrera(Guardian):
         return state
 
 
+class DirectoConCarrera(GuardianConCarrera, EscritorDirecto):
+    """La columna "Sin RungGate": escritor directo con los mismos ganchos del banco."""
+
+
 def run_scenario(sc, mode, raw, scale, log_path, sombra=None):
     """Corre un escenario. Con `sombra` (la configuración en modo sombra) cuenta además las
     escrituras que llegan al PLC por debajo de RungGate, que tienen que ser cero."""
@@ -156,7 +161,8 @@ def run_scenario(sc, mode, raw, scale, log_path, sombra=None):
             crear(e, c, tags, modbus_client, base_dir=base), al_plc))
 
     def start():
-        return GuardianConCarrera(raw, log_path=log_path, clock=lambda: time.monotonic() * scale,
+        clase = DirectoConCarrera if mode == "sin_runggate" else GuardianConCarrera
+        return clase(raw, log_path=log_path, clock=lambda: time.monotonic() * scale,
                                   **MODES[mode], **extra)
 
     g = start()
