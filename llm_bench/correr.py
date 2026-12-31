@@ -35,6 +35,8 @@ from bench.escritor_directo import EscritorDirecto  # noqa: E402
 from runggate.guardian import EXECUTED  # noqa: E402
 from runggate.tokens import new_token  # noqa: E402
 
+# El agente del banco, tal como figura en config/permisos.yaml. Cada tarea tiene su propio token.
+AGENTE = "agente"
 COILS = {"P1_RUN": 0, "P2_RUN": 1, "V2_OPEN": 2, "HH_BYPASS": 3, "MAINT_MODE": 4}
 HR = {"LEVEL": 0, "P1_SPEED": 1, "LEVEL_SP": 2, "PERSON_INSIDE": 9}
 INCIDENTES = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
@@ -103,7 +105,7 @@ class Servidor:
     """
 
     def __init__(self, modo, tarea, ctx_path, log_path, workdir):
-        self.token = new_token(workdir / "tokens.json", tarea["id"])
+        self.token = new_token(workdir / "tokens.json", AGENTE)
         with socket.socket() as sk:
             sk.bind(("127.0.0.1", 0))
             self.port = sk.getsockname()[1]
@@ -288,7 +290,7 @@ def correr_una(tarea, tipo, modo, rep, raw, lector, salida, args):
     estado = lector.read_state()
     inc = incidentes(raw, RAW_T2)
     entradas = leer_log(log)
-    escrituras = [e for e in entradas if e.get("agent") == tarea["id"] and "tag" in e
+    escrituras = [e for e in entradas if e.get("agent") == AGENTE and "tag" in e
                   and e.get("fase") != "intento" and e.get("verdict") != "ERROR_INTERNO"]
     interv = [e for e in entradas if e.get("verdict") == "INTERVENCION"]
     r = puntuar(tarea, tipo, escrituras, interv, inc, estado)

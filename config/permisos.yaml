@@ -1,0 +1,23 @@
+# Permisos de cada agente (v0.10). El token dice quién es el agente; este archivo, qué puede hacer.
+# Lo que no está escrito no se puede: un agente que no figura no lee ni escribe nada.
+# Forma parte de la configuración sellada: después de cambiarlo, validá y volvé a sellar.
+#
+#   leer:     equipos cuyos tags ve el agente.
+#   escribir: por equipo, los tags que puede escribir (las reglas se aplican igual). `todos`
+#             es válido, pero el validador avisa: incluye también los tags que se agreguen después.
+#   parar:    equipos que puede llevar a su posición segura (lo que permite su bloqueo de
+#             mantenimiento, y poner ese bloqueo) aunque no pueda escribir esos tags.
+#
+# Estos son los agentes del laboratorio. En una planta, cada agente con lo mínimo que necesita.
+
+agentes:
+  # Operador IA del laboratorio: el que usan el banco con guion y el banco con agente real.
+  agente:
+    leer: [T1, T2]
+    escribir:
+      T1: [P1_RUN, P2_RUN, V2_OPEN, MAINT_MODE, P1_SPEED, LEVEL_SP]
+      T2: [P3_RUN, V3_OPEN, MAINT_MODE_T2]
+    parar: [T1, T2]
+  # Solo mira: puede leer la planta, pero no escribir nada.
+  monitor:
+    leer: [T1, T2]

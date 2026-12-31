@@ -1,5 +1,5 @@
 """
-Validador de políticas: revisa tags.yaml, policy.yaml y model.yaml antes de cargarlos.
+Validador de políticas: revisa tags.yaml, policy.yaml, model.yaml y permisos.yaml antes de cargarlos.
 
 Busca tres clases de problemas:
   1. Estructura y referencias: tipos de regla desconocidos, claves faltantes o mal escritas,
@@ -15,12 +15,14 @@ se ve contra el PLC real: certificados, credenciales y tipos de dato de los nodo
 Para las preguntas de alcanzabilidad usa el propio motor como oráculo, con la predicción
 apagada (la predicción solo agrega bloqueos, así que el resultado es conservador).
 
-Uso:  python -m runggate.validate [--policy ruta] [--tags ruta] [--model ruta]
-                                  [--format text|json] [--strict] [--sellar] [--sello ruta] [--conectar]
+Uso:  python -m runggate.validate [--policy ruta] [--tags ruta] [--model ruta] [--permisos ruta]
+                                  [--tokens ruta] [--format text|json] [--strict] [--sellar] [--sello ruta]
+                                  [--conectar]
 Código de salida: 0 sin errores, 1 advertencias con --strict, 2 errores.
 """
 import argparse
 import ast
+import os
 import ipaddress
 import re
 import urllib.parse
@@ -77,6 +79,8 @@ PLC_LIMITS = {"max_state_age_ms": (50, 2000), "timeout_s": (0.1, 10), "supervise
 REG_MAX = 65535
 # Nombres que las expresiones de la política ya usan: un tag con ese nombre quedaría tapado.
 RESERVED_NAMES = {"new", "old"}
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SIN_PERMISOS = object()  # validate() sin permisos.yaml: no se revisan (tests de reglas sueltas)
 # Textos de tags.yaml que le llegan al agente: cortos y sin saltos de línea, para que un
 # tags.yaml manipulado no sirva para inyectarle instrucciones.
 TEXT_LIMITS = {"desc": 120, "unit": 16}
@@ -1136,7 +1140,69 @@ def _informational(ctx, rep):
                     "el ritmo solo cuenta escrituras que pasaron por RungGate (al reiniciar se reconstruye desde el registro); no es un tope de valor")
 
 
-def validate(tags_cfg, policy, model_cfg=None):
+def _check_permisos(doc, ctx, equipos, lockout, rep):
+    """permisos.yaml: cada agente, qué equipos lee, qué tags escribe y qué equipos puede parar."""
+    from .permisos import AGENTE_KEYS, TODOS
+    w = "permisos.yaml"
+    if not isinstance(doc, dict) or set(doc) != {"agentes"} or not isinstance(doc["agentes"], dict) or not doc["agentes"]:
+        rep.add(ERROR, "PERMS-INVALID", w, "tiene que ser `agentes:` con al menos un agente: {leer, escribir, parar}")
+        return
+    equipos = set(equipos) or {m.get("equipo") for m in ctx.tags.values()}
+    con_parada = {ctx.tags[t]["equipo"] for _, _, allow in lockout for t in allow if t in ctx.tags}
+    for nombre, p in sorted(doc["agentes"].items(), key=lambda kv: str(kv[0])):
+        wa = f"{w}:{nombre}"
+        if not isinstance(nombre, str) or not AGENT_NAME_RE.match(nombre):
+            rep.add(ERROR, "PERMS-INVALID", wa, "nombre de agente inválido: entre 1 y 64 caracteres, letras, números, _ . -")
+            continue
+        if p is None:
+            p = {}
+        if not isinstance(p, dict) or set(p) - AGENTE_KEYS:
+            rep.add(ERROR, "PERMS-INVALID", wa, f"claves válidas: {', '.join(sorted(AGENTE_KEYS))}")
+            continue
+        leer, escribir, parar = p.get("leer") or [], p.get("escribir") or {}, p.get("parar") or []
+        if not isinstance(leer, list) or not isinstance(parar, list) or not isinstance(escribir, dict):
+            rep.add(ERROR, "PERMS-INVALID", wa, "`leer` y `parar` son listas de equipos; `escribir` es equipo -> [tags]")
+            continue
+        for eq in sorted(map(str, set(leer) | set(parar) | set(escribir))):
+            if eq not in equipos:
+                rep.add(ERROR, "PERMS-UNKNOWN-EQUIPO", wa, f"equipo {eq!r} inexistente")
+        for eq in sorted(map(str, (set(escribir) | set(parar)) - set(leer))):
+            if eq in equipos:
+                rep.add(ERROR, "PERMS-NO-READ", wa, f"puede escribir o parar {eq} sin poder leerlo: sin ver la planta no se opera")
+        for eq, lista in sorted(escribir.items(), key=lambda kv: str(kv[0])):
+            if lista == TODOS:
+                rep.add(WARNING, "PERMS-WILDCARD", f"{wa}.escribir.{eq}",
+                        f"`todos`: el agente puede escribir cualquier tag de {eq}, también los que se agreguen después")
+                continue
+            if not isinstance(lista, list) or not lista:
+                rep.add(ERROR, "PERMS-INVALID", f"{wa}.escribir.{eq}", "tiene que ser una lista de tags o `todos`")
+                continue
+            for t in lista:
+                m = ctx.tags.get(t)
+                if m is None or m.get("equipo") != eq:
+                    rep.add(ERROR, "PERMS-UNKNOWN-TAG", f"{wa}.escribir.{eq}", f"{t!r} no es un tag de {eq}")
+                elif not ctx.writable(t):
+                    rep.add(ERROR, "PERMS-NOT-WRITABLE", f"{wa}.escribir.{eq}", f"{t} es de solo lectura")
+        for eq in sorted(map(str, parar)):
+            if eq in equipos and eq not in con_parada:
+                rep.add(WARNING, "PERMS-NO-SAFE", f"{wa}.parar",
+                        f"{eq} no tiene posición segura declarada (lockout.allow): `parar` no le permite nada")
+        if not leer and not escribir and not parar:
+            rep.add(WARNING, "PERMS-EMPTY", wa, "el agente no puede hacer nada: si no hace falta, sacalo del archivo")
+
+
+def check_tokens_vs_permisos(tokens_doc, permisos_doc, rep):
+    """Cruza el archivo de tokens con permisos.yaml (python -m runggate.validate --tokens)."""
+    con_token = {t.get("agente") for t in (tokens_doc or {}).get("tokens", [])}
+    con_permiso = set(((permisos_doc or {}).get("agentes") or {}))
+    for a in sorted(con_token - con_permiso):
+        rep.add(WARNING, "PERMS-TOKEN-SIN-PERMISOS", f"tokens:{a}",
+                "tiene token pero no figura en permisos.yaml: se va a autenticar y no va a poder hacer nada")
+    for a in sorted(con_permiso - con_token):
+        rep.add(INFO, "PERMS-SIN-TOKEN", f"permisos.yaml:{a}", "tiene permisos pero todavía no tiene token")
+
+
+def validate(tags_cfg, policy, model_cfg=None, permisos=_SIN_PERMISOS):
     rep = Report()
     tags = _check_tags(tags_cfg, rep)
     equipos = _check_equipos(tags_cfg, tags, rep)
@@ -1176,6 +1242,8 @@ def validate(tags_cfg, policy, model_cfg=None):
     envelope = _check_envelope(ctx, rep)
     lockout = _check_lockout(ctx, rep)
     _check_sis(ctx, policy.get("sis"), equipos or {}, lockout, rep)
+    if permisos is not _SIN_PERMISOS:
+        _check_permisos(permisos, ctx, equipos or {}, lockout, rep)
     if structural:
         rep.add(INFO, "SEMANTIC-SKIPPED", "policy.yaml",
                 "con errores de estructura no se analizan alcanzabilidad, bloqueo ni reglas muertas")
@@ -1188,19 +1256,27 @@ def validate(tags_cfg, policy, model_cfg=None):
     return rep
 
 
-def load_and_validate(tags_path=None, policy_path=None, model_path=None, seal_path=None, seal_level=None):
+def default_permisos_path(policy_path=None):
+    return Path(policy_path or ROOT / "config/policy.yaml").parent / "permisos.yaml"
+
+
+def load_and_validate(tags_path=None, policy_path=None, model_path=None, seal_path=None, seal_level=None,
+                      permisos_path=None):
     """Lee cada archivo una sola vez, valida ese contenido y, si se pide, lo compara con el sello.
 
     Devuelve (reporte, tags, política, modelo); el reporte trae además `hashes` (SHA-256 de los
     bytes leídos). Quien carga RungGate tiene que usar exactamente estos datos: volver a leer
     los archivos abriría una ventana para cargar algo distinto de lo validado y sellado.
     `seal_level` es ERROR para cargar (sin sello no arranca), WARNING para la CLI, o None.
+    permisos.yaml (junto a policy.yaml, salvo que se indique otro) es obligatorio y entra al sello;
+    lo que se leyó queda en `reporte.permisos`.
     """
     paths = {
         "tags.yaml": Path(tags_path or ROOT / "config/tags.yaml"),
         "policy.yaml": Path(policy_path or ROOT / "config/policy.yaml"),
     }
     mp = Path(model_path or ROOT / "config/model.yaml")
+    pp = Path(permisos_path) if permisos_path else default_permisos_path(paths["policy.yaml"])
     data, hashes = {}, {}
     rep = Report()
 
@@ -1221,12 +1297,22 @@ def load_and_validate(tags_path=None, policy_path=None, model_path=None, seal_pa
         except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
             rep.add(ERROR, "YAML-INVALID", "model.yaml", str(e).replace("\n", " "))
             model = {}
+    permisos = None
+    try:
+        permisos = read("permisos.yaml", pp)
+    except FileNotFoundError:
+        rep.add(ERROR, "PERMS-MISSING", "permisos.yaml",
+                f"no está {pp.name} junto a policy.yaml: sin permisos por agente ningún agente puede hacer nada")
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+        rep.add(ERROR, "YAML-INVALID", "permisos.yaml", str(e).replace("\n", " "))
     if rep.errors:
         rep.hashes = hashes
+        rep.permisos = None
         return rep, None, None, None
     tags, policy = data["tags.yaml"], data["policy.yaml"]
-    rep = validate(copy.deepcopy(tags), copy.deepcopy(policy), copy.deepcopy(model))
+    rep = validate(copy.deepcopy(tags), copy.deepcopy(policy), copy.deepcopy(model), copy.deepcopy(permisos))
     rep.hashes = hashes
+    rep.permisos = permisos
     if seal_level is not None:
         check_seal(hashes, seal_path or default_seal_path(paths["policy.yaml"]), rep, seal_level)
     return rep, tags, policy, model
@@ -1270,6 +1356,9 @@ def main(argv=None):
     ap.add_argument("--tags")
     ap.add_argument("--policy")
     ap.add_argument("--model")
+    ap.add_argument("--permisos", help="ruta de permisos.yaml (por defecto, junto a policy.yaml)")
+    ap.add_argument("--tokens", default=os.environ.get("RUNGGATE_TOKENS"),
+                    help="archivo de tokens para cruzarlo con permisos.yaml (por defecto, RUNGGATE_TOKENS)")
     ap.add_argument("--sello", help="ruta del sello (por defecto, sello.json junto a policy.yaml)")
     ap.add_argument("--sellar", action="store_true",
                     help="si no hay errores, escribe el sello con los hashes de lo que se acaba de validar")
@@ -1280,7 +1369,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     seal_path = Path(a.sello) if a.sello else default_seal_path(a.policy)
     rep = load_and_validate(a.tags, a.policy, a.model, seal_path=seal_path,
-                            seal_level=None if a.sellar else WARNING)[0]
+                            seal_level=None if a.sellar else WARNING, permisos_path=a.permisos)[0]
+    if a.tokens and rep.permisos is not None:
+        try:
+            tokens_doc = json.loads(read_bytes(a.tokens).decode("utf-8"))
+        except FileNotFoundError:
+            tokens_doc = None
+        except (OSError, ValueError) as e:
+            rep.add(ERROR, "TOKENS-INVALID", Path(a.tokens).name, f"no se puede leer ({e})")
+            tokens_doc = None
+        if tokens_doc is not None:
+            check_tokens_vs_permisos(tokens_doc, rep.permisos, rep)
     if a.sellar and not rep.errors:
         seal_path.write_text(seal_document(rep.hashes), encoding="utf-8")
         rep.add(INFO, "SEALED", seal_path.name, f"configuración sellada ({config_digest(rep.hashes)[:16]})")

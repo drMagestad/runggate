@@ -134,6 +134,25 @@ def _mapa_modbus_t2():
             for tag, _, _, (tabla, addr, esc) in plant.NODOS_T2}
 
 
+def escribir_permisos(carpeta, tags=None):
+    """permisos.yaml para una configuración de prueba: copia el del repo o, si se pasa `tags`
+    (el contenido de tags.yaml), le da al agente "agente" todos los tags escribibles de cada equipo."""
+    import shutil
+    import yaml as _yaml
+    destino = Path(carpeta) / "permisos.yaml"
+    if tags is None:
+        shutil.copy(Path(__file__).resolve().parent.parent / "config" / "permisos.yaml", destino)
+        return destino
+    escribir = {}
+    for n, m in tags["tags"].items():
+        if m.get("writable", True) is not False:
+            escribir.setdefault(m.get("equipo", "plc"), []).append(n)
+    equipos = sorted(tags.get("equipos") or {"plc": None})
+    doc = {"agentes": {"agente": {"leer": equipos, "escribir": escribir, "parar": equipos}}}
+    destino.write_text(_yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+    return destino
+
+
 def por_equipo(plc, plc_t2):
     """conector_factory: T1 por Modbus contra `plc`; T2 contra `plc_t2` con el mapa del simulador."""
     from runggate.conectores.modbus import ModbusConector

@@ -32,7 +32,7 @@ def free_port():
 @pytest.fixture
 def server(tmp_path):
     plc = FakePLC()
-    tok = new_token(tmp_path / "tokens.json", "agente-a")
+    tok = new_token(tmp_path / "tokens.json", "agente")
     g = Guardian(log_path=tmp_path / "audit.jsonl", supervise=False, conector_factory=por_equipo(plc, FakePLC.t2()))
     port = free_port()
     _, app = mcp_server.build(g, TokenStore(tmp_path / "tokens.json"), "127.0.0.1", port,
@@ -81,7 +81,7 @@ def test_la_identidad_sale_del_token(server, monkeypatch):
     monkeypatch.setenv("AGENT_ID", "operador-humano")  # ya no se usa: no puede cambiar la identidad
     out = call(server["url"], server["token"], "escribir_tag", {"tag": "P1_SPEED", "valor": 60, "motivo": "subir"})
     assert out["resultado"] == "PERMITIDO"
-    assert entries(server["log"])[-1]["agent"] == "agente-a"
+    assert entries(server["log"])[-1]["agent"] == "agente"
 
 
 def test_runggate_off_en_el_entorno_no_apaga_nada(server, monkeypatch):
@@ -104,7 +104,7 @@ def test_error_interno_no_muestra_la_traza(server, monkeypatch):
     out = call(server["url"], server["token"], "leer_planta")
     assert out["resultado"] == "ERROR_INTERNO" and "Division" not in json.dumps(out)
     e = entries(server["log"])[-1]
-    assert e["verdict"] == "ERROR_INTERNO" and "ZeroDivisionError" in e["reasons"][0] and e["agent"] == "agente-a"
+    assert e["verdict"] == "ERROR_INTERNO" and "ZeroDivisionError" in e["reasons"][0] and e["agent"] == "agente"
 
 
 def test_leer_planta_informa_la_vigilancia(server):

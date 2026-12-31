@@ -45,6 +45,7 @@ from .conectores import PLCError, SoloLectura, crear
 from .conectores.modbus import _eng, modbus_client  # noqa: F401  (se re-exportan)
 from .engine import ALLOW, APPROVAL, DENY, Decision, InterlockEngine
 from .equipos import ModeloAcotado, bloqueos, dependencias, dependencias_vigilancia, equipos_y_tags
+from .permisos import NOT_AUTHORIZED, Permisos
 from .validate import ERROR, config_digest, load_and_validate
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -87,18 +88,20 @@ class Runtime:
     model_cfg: dict = None
     sis: dict = None
     base_dir: Path = None
+    permisos: dict = None
 
 
-def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=None):
+def load_runtime(tags_path=None, policy_path=None, model_path=None, seal_path=None, permisos_path=None):
     """Carga la configuración validada y sellada. Si no pasa la validación o el sello, lanza PolicyError."""
     report, tags_cfg, policy, model_cfg = load_and_validate(tags_path, policy_path, model_path,
-                                                            seal_path=seal_path, seal_level=ERROR)
+                                                            seal_path=seal_path, seal_level=ERROR,
+                                                            permisos_path=permisos_path)
     if report.errors:
         raise PolicyError("La configuración no pasó la validación o el sello; RungGate no arranca.\n" + report.text(), report)
     model = ModeloAcotado(model_cfg) if model_cfg is not None else None
     return Runtime(tags_cfg, policy["rules"], policy.get("supervise", []), model, policy.get("lockout") or {},
                    report.hashes, config_digest(report.hashes), model_cfg, policy.get("sis") or {},
-                   Path(tags_path or ROOT / "config/tags.yaml").resolve().parent)
+                   Path(tags_path or ROOT / "config/tags.yaml").resolve().parent, report.permisos)
 
 
 def load_config(tags_path=None, policy_path=None, model_path=None, full=False, seal_path=None):
@@ -139,9 +142,10 @@ class Guardian:
 
     def __init__(self, log_path=None, clock=time.monotonic, approver=None,
                  tags_path=None, policy_path=None, predictive=True, supervise=True, supervise_period=0.1,
-                 client_factory=modbus_client, anchor=None, seal_path=None, model_path=None, conector_factory=None):
+                 client_factory=modbus_client, anchor=None, seal_path=None, model_path=None, conector_factory=None,
+                 permisos_path=None):
         try:
-            rt = load_runtime(tags_path, policy_path, model_path, seal_path=seal_path)
+            rt = load_runtime(tags_path, policy_path, model_path, seal_path=seal_path, permisos_path=permisos_path)
         except PolicyError as e:
             errors = e.report.errors if e.report else []
             log = AuditLog(log_path or ROOT / "audit.jsonl", anchor=anchor)
@@ -172,6 +176,9 @@ class Guardian:
         lks = bloqueos(rt.lockout, self.tags)
         self.safe_positions = {t: v for lk in lks for t, v in lk["allow"].items()}
         self.lockout_tags = {lk["tag"] for lk in lks}
+        # Permisos por agente, y lo que `parar` deja escribir: la posición segura y poner el bloqueo.
+        self.permisos = Permisos.desde(rt.permisos, self.tags)
+        self.paradas = dict(self.safe_positions, **{t: True for t in self.lockout_tags})
         # Estado del SIS por equipo: qué tag dice que está sano y qué se permite si no lo está
         # (por defecto, lo que permite el bloqueo de mantenimiento de ese equipo).
         self.sis = {}
@@ -603,9 +610,32 @@ class Guardian:
         entry = {"agent": agent, "tag": tag, "value": value, "motivo": motivo, "runggate": self.enabled}
         self._call.sent = False
         try:
+            negado = self._autorizar(agent, tag, value)
+            if negado is not None:
+                return self._finish(negado, entry, t0)
             return self._write_guarded(tag, value, motivo, entry, t0)
         except Exception as e:  # fail-closed: lo inesperado no deja escrituras sin decidir ni sin registrar
             return self._internal_error(tag, value, entry, t0, e)
+
+    def _autorizar(self, agent, tag, value):
+        """Permiso del agente (permisos.yaml), antes que cualquier lectura o regla. None si puede."""
+        p = self.permisos.de(agent)
+        if p is None:
+            return Decision(NOT_AUTHORIZED, tag, value, ["ACCESO"],
+                            [f"El agente {str(agent)[:64]!r} no figura en permisos.yaml: no puede hacer nada."])
+        meta = self.tags.get(tag)
+        if tag in p.escribir or meta is None or meta.get("writable", True) is False:
+            return None  # los tags inexistentes o de solo lectura los bloquean las reglas, para todos igual
+        if meta is not None and meta["equipo"] in p.parar and tag in self.paradas:
+            try:
+                if self._to_raw(tag, self.normalize(tag, value)) == self._to_raw(tag, self.paradas[tag]):
+                    return None
+            except (ValueError, TypeError):
+                pass
+            return Decision(NOT_AUTHORIZED, tag, value, ["ACCESO"],
+                            [f"En {meta['equipo']} este agente solo puede llevar los equipos a su posición segura "
+                             f"({tag}={_fmt(self.paradas[tag])})."])
+        return Decision(NOT_AUTHORIZED, tag, value, ["ACCESO"], [f"Este agente no tiene permiso para escribir {tag}."])
 
     def _write_guarded(self, tag, value, motivo, entry, t0):
         eqs = self._deps_of(tag)

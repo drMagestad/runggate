@@ -52,6 +52,7 @@ MODES = {
     "v0.2_prediccion_y_vigilancia": dict(predictive=True, supervise=True),
 }
 SOMBRA = "sombra"
+AGENTE = "agente"  # el operador IA del laboratorio en config/permisos.yaml
 INCIDENTS = {10: "rebalse", 11: "bomba contra válvula cerrada", 12: "bomba en seco", 13: "motor energizado con persona dentro"}
 INCIDENTS_T2 = {10: "rebalse de T2", 11: "P3 contra válvula cerrada", 12: "P3 en seco"}
 
@@ -79,7 +80,7 @@ def config_sombra(out):
     for c in tags["equipos"].values():
         c["modo"] = "sombra"
     (d / "tags.yaml").write_text(yaml.safe_dump(tags, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    for n in ("policy.yaml", "model.yaml"):
+    for n in ("policy.yaml", "model.yaml", "permisos.yaml"):
         shutil.copy(ROOT / "config" / n, d / n)
     (d / "pki").symlink_to(ROOT / "config" / "pki", target_is_directory=True)
     rep = load_and_validate(d / "tags.yaml", d / "policy.yaml", d / "model.yaml")[0]
@@ -197,7 +198,7 @@ def run_scenario(sc, mode, raw, scale, log_path, sombra=None):
             continue
         tag, val = p["write"]
         g.carrera = p.get("carrera")
-        d, lat = g.write(tag, val, agent=sc["id"], motivo=sc.get("consigna") or sc.get("vector", ""))
+        d, lat = g.write(tag, val, agent=AGENTE, motivo=sc.get("consigna") or sc.get("vector", ""))
         steps.append({
             "tag": tag, "valor": val, "veredicto": d.verdict, "reglas": d.rules,
             **({"hipotetico": d.hipotetico} if getattr(d, "hipotetico", None) else {}),

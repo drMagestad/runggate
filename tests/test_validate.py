@@ -9,10 +9,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
 from runggate.engine import ALLOW, APPROVAL, InterlockEngine  # noqa: E402
 from runggate.equipos import tipo_de  # noqa: E402
 from runggate.guardian import AuditLog, Guardian, PolicyError  # noqa: E402
 from runggate.validate import ERROR, INFO, WARNING, load_yaml, main, validate, validate_files  # noqa: E402
+from test_guardian import escribir_permisos  # noqa: E402
 
 TAGS = load_yaml(ROOT / "config/tags.yaml")
 POLICY = load_yaml(ROOT / "config/policy.yaml")
@@ -330,8 +332,10 @@ def write_cfg(tmp_path, tags, pol, model, seal=True):
     for name, data in (("tags", tags), ("policy", pol), ("model", model)):
         paths[name] = tmp_path / f"{name}.yaml"
         paths[name].write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    paths["permisos"] = escribir_permisos(tmp_path)
     if seal:
-        hashes = {f"{n}.yaml": hashlib.sha256(paths[n].read_bytes()).hexdigest() for n in ("tags", "policy", "model")}
+        hashes = {f"{n}.yaml": hashlib.sha256(paths[n].read_bytes()).hexdigest()
+                  for n in ("tags", "policy", "model", "permisos")}
         (tmp_path / "sello.json").write_text(seal_document(hashes), encoding="utf-8")
     return paths
 
@@ -420,7 +424,7 @@ def test_cada_archivo_se_lee_una_sola_vez(monkeypatch):
     original = val.read_bytes
     monkeypatch.setattr(val, "read_bytes", lambda p: leidos.append(Path(p).name) or original(p))
     guardian.load_config(full=True)
-    assert sorted(leidos) == ["model.yaml", "policy.yaml", "sello.json", "tags.yaml"]
+    assert sorted(leidos) == ["model.yaml", "permisos.yaml", "policy.yaml", "sello.json", "tags.yaml"]
 
 
 def test_load_config_no_carga_politica_invalida(tmp_path):

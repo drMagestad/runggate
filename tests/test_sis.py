@@ -114,6 +114,8 @@ def test_permitido_propio_reemplaza_al_bloqueo(t1, t2, tmp_path):
         paths[n].write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     (tmp_path / "pki").symlink_to(ROOT / "config" / "pki", target_is_directory=True) \
         if (ROOT / "config" / "pki").exists() else None
+    from test_guardian import escribir_permisos
+    escribir_permisos(tmp_path, tags)
     rep = load_and_validate(paths["tags"], paths["policy"], paths["model"])[0]
     assert not rep.errors, rep.text()
     (tmp_path / "sello.json").write_text(seal_document(rep.hashes), encoding="utf-8")

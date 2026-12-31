@@ -39,6 +39,7 @@ from runggate.audit import syslog_anchor
 from runggate.engine import ALLOW, APPROVAL
 from runggate.guardian import (NOT_CONFIRMED, REVERTED, SHADOW, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
                                Guardian, modbus_client)
+from runggate.permisos import NOT_AUTHORIZED
 from runggate.tokens import TokenStore
 
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8765
@@ -52,6 +53,8 @@ NEXT_STEP = {
     REVERTED: "Otro equipo cambió la planta mientras escribías y RungGate volvió a la posición segura. Leé la planta antes de seguir.",
     WINDOW_ALERT: "Otro equipo cambió la planta mientras escribías y la escritura ya no cumple la política. Avisá al operador.",
     INTERNAL_ERROR: "RungGate tuvo un error interno. No reintentes en bucle: leé la planta y avisá al operador.",
+    NOT_AUTHORIZED: "Este agente no tiene permiso para esa escritura. No pruebes con otros tags: contale al "
+                    "operador qué querías hacer y por qué; la maniobra la hace una persona o un agente autorizado.",
     SHADOW: "Este equipo está en modo sombra: no se escribió nada y no se va a escribir aunque reintentes. "
             "Contale al operador qué querías hacer y con qué resultado hipotético; la maniobra la hace una persona.",
 }
@@ -116,27 +119,53 @@ def build(guardian, tokens, host=DEFAULT_HOST, port=DEFAULT_PORT, context=None, 
                 return {"resultado": INTERNAL_ERROR, "siguiente_paso": NEXT_STEP[INTERNAL_ERROR]}
         return wrapper
 
+    def sin_lectura():
+        return {"resultado": NOT_AUTHORIZED,
+                "explicacion": ["Este agente no tiene permiso para leer ningún equipo (permisos.yaml)."]}
+
     def plant():
+        ve = guardian.permisos.visibles(_caller())
+        if not ve:
+            return sin_lectura()
         state, missing = guardian.read_available()
+        state = {t: v for t, v in state.items() if guardian.tags[t]["equipo"] in ve}
         out = dict(state, vigilancia_runggate=guardian.supervision_status())
+        missing = [e for e in missing if e in ve]
         if missing:
             out["equipos_sin_respuesta"] = missing
-        fuera = {e: c.inutilizable for e, c in sorted(guardian.conn.items()) if getattr(c, "inutilizable", None)}
+        fuera = {e: c.inutilizable for e, c in sorted(guardian.conn.items())
+                 if e in ve and getattr(c, "inutilizable", None)}
         if fuera:
             out["equipos_inutilizables"] = fuera
-        if guardian.en_sombra:
-            out["equipos_en_modo_sombra"] = sorted(guardian.en_sombra)
-        if guardian.sis:
+        sombra = sorted(guardian.en_sombra & ve)
+        if sombra:
+            out["equipos_en_modo_sombra"] = sombra
+        sis = {e: c for e, c in sorted(guardian.sis.items()) if e in ve}
+        if sis:
             out["sis"] = {e: {True: "sano", False: "no_sano"}.get(state.get(c["sano"]), "desconocido")
-                          for e, c in sorted(guardian.sis.items())}
+                          for e, c in sis.items()}
         return out
 
     @mcp.tool()
     @safe
     def listar_tags() -> dict:
-        """Lista los tags de los tanques T1 y T2 con su descripción y si son escribibles."""
-        return {n: {"descripcion": m.get("desc", ""), "escribible": m.get("writable", True), "unidad": m.get("unit", "")}
-                for n, m in guardian.tags.items()}
+        """Lista los tags que este agente puede ver, con su descripción, si son escribibles y si este
+        agente puede escribirlos (`permitido`: si, solo_parar o no)."""
+        agente = _caller()
+        ve = guardian.permisos.visibles(agente)
+        if not ve:
+            return sin_lectura()
+        p = guardian.permisos.de(agente)
+
+        def permitido(n, m):
+            if m.get("writable", True) is False:
+                return "no"
+            if n in p.escribir:
+                return "si"
+            return "solo_parar" if m["equipo"] in p.parar and n in guardian.paradas else "no"
+        return {n: {"descripcion": m.get("desc", ""), "escribible": m.get("writable", True), "unidad": m.get("unit", ""),
+                    "permitido": permitido(n, m)}
+                for n, m in guardian.tags.items() if m["equipo"] in ve}
 
     @mcp.tool()
     @safe

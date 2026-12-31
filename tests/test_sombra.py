@@ -18,7 +18,7 @@ from runggate.conectores import SoloLectura  # noqa: E402
 from runggate.engine import ALLOW, APPROVAL, DENY  # noqa: E402
 from runggate.guardian import OBSERVED, SHADOW, SIM_INTERVENTION, Guardian  # noqa: E402
 from runggate.validate import ERROR, INFO, WARNING, load_and_validate, load_yaml, seal_document, validate  # noqa: E402
-from test_guardian import COIL, HR, FakePLC, log_entries, por_equipo  # noqa: E402
+from test_guardian import COIL, HR, FakePLC, escribir_permisos, log_entries, por_equipo  # noqa: E402
 
 TAGS = load_yaml(ROOT / "config/tags.yaml")
 POLICY = load_yaml(ROOT / "config/policy.yaml")
@@ -42,6 +42,7 @@ def sellar(tmp_path, tags, pol, model):
     for n, data in (("tags", tags), ("policy", pol), ("model", model)):
         paths[n] = tmp_path / f"{n}.yaml"
         paths[n].write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    escribir_permisos(tmp_path, tags)
     if (ROOT / "config" / "pki").exists() and not (tmp_path / "pki").exists():
         (tmp_path / "pki").symlink_to(ROOT / "config" / "pki", target_is_directory=True)
     rep = load_and_validate(paths["tags"], paths["policy"], paths["model"])[0]
@@ -356,7 +357,7 @@ def test_mcp_devuelve_sombra_y_el_resultado_hipotetico(t1, make, tmp_path):
     from runggate.tokens import TokenStore, new_token
     from test_mcp_server import call, free_port
     g = make(sombra_en=("T1", "T2"))
-    tok = new_token(tmp_path / "tokens.json", "agente-a")
+    tok = new_token(tmp_path / "tokens.json", "agente")
     port = free_port()
     _, app = mcp_server.build(g, TokenStore(tmp_path / "tokens.json"), "127.0.0.1", port)
     srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))

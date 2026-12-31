@@ -1,9 +1,10 @@
 {
   "archivos": {
     "model.yaml": "50f88f6b0cf223f011410fec8f4e990038634d659e1f19071874f72ed7c08659",
+    "permisos.yaml": "bf8fc61e55b4498abcd6c9d89c85e4e22dfe148d23bedb1459a035db90c8f9f6",
     "policy.yaml": "676e6e55becf059b9be1ddc3ef5b30fdde05b93225aef311e64d5cc3a4234633",
     "tags.yaml": "c377b8226e4d39e5c3bf9ef084b67600d284898d50ed33db87e7385655ba06af"
   },
-  "configuracion": "2c78327b15aa708b1f4c687e74a92f92047ba6c07a6b6614c774ebd79ecd2ec9",
+  "configuracion": "d742fc294b89f9eccdb0ba95d93412e4d5ddb9a41b6267f0490722729697a2cf",
   "formato": 1
 }

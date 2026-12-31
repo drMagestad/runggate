@@ -19,7 +19,7 @@ from runggate.engine import ALLOW, DENY, ProcessModel  # noqa: E402
 from runggate.equipos import ModeloAcotado, cierre, dependencias, equipos_y_tags  # noqa: E402
 from runggate.guardian import Guardian  # noqa: E402
 from runggate.validate import ERROR, WARNING, load_yaml, validate  # noqa: E402
-from test_guardian import COIL, FakePLC, log_entries, por_equipo, por_puerto, wait_for  # noqa: E402
+from test_guardian import COIL, FakePLC, escribir_permisos, log_entries, por_equipo, por_puerto, wait_for  # noqa: E402
 
 TAGS = load_yaml(ROOT / "config/tags.yaml")
 POLICY = load_yaml(ROOT / "config/policy.yaml")
@@ -250,6 +250,7 @@ def legacy(tmp_path):
     for name, data in (("tags", tags), ("policy", pol), ("model", model)):
         paths[name] = tmp_path / f"{name}.yaml"
         paths[name].write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    escribir_permisos(tmp_path, tags)
     return tags, pol, model, paths
 
 
