@@ -1202,6 +1202,28 @@ def check_tokens_vs_permisos(tokens_doc, permisos_doc, rep):
         rep.add(INFO, "PERMS-SIN-TOKEN", f"permisos.yaml:{a}", "tiene permisos pero todavía no tiene token")
 
 
+def check_ancla(destino, ca, rep):
+    """El destino de las anclas del registro (RUNGGATE_ANCLA), si se declaró."""
+    w = "RUNGGATE_ANCLA"
+    if destino.startswith("tls://"):
+        u = urllib.parse.urlsplit(destino)
+        if not u.hostname or not u.port:
+            rep.add(ERROR, "ANCHOR-INVALID", w, "usá tls://host:puerto")
+        elif not ca:
+            rep.add(ERROR, "ANCHOR-TLS-NO-CA", w, "con tls:// hace falta RUNGGATE_ANCLA_CA (certificado del colector o de su CA)")
+        else:
+            try:
+                read_bytes(ca)
+                rep.add(INFO, "ANCHOR-TLS", w, f"anclas por syslog sobre TLS a {u.hostname}:{u.port}")
+            except OSError as e:
+                rep.add(ERROR, "ANCHOR-CA-INVALID", "RUNGGATE_ANCLA_CA", f"no se puede leer ({e})")
+    elif ":" in destino:
+        rep.add(WARNING, "ANCHOR-UDP", w, "anclas por syslog UDP: no se sabe si llegan y no se autentica el origen. "
+                                          "Solo laboratorio; en una planta, tls://host:puerto")
+    else:
+        rep.add(INFO, "ANCHOR-LOCAL", w, "anclas al syslog de esta misma máquina: quien la controle puede borrarlas también")
+
+
 def validate(tags_cfg, policy, model_cfg=None, permisos=_SIN_PERMISOS):
     rep = Report()
     tags = _check_tags(tags_cfg, rep)
@@ -1359,6 +1381,10 @@ def main(argv=None):
     ap.add_argument("--permisos", help="ruta de permisos.yaml (por defecto, junto a policy.yaml)")
     ap.add_argument("--tokens", default=os.environ.get("RUNGGATE_TOKENS"),
                     help="archivo de tokens para cruzarlo con permisos.yaml (por defecto, RUNGGATE_TOKENS)")
+    ap.add_argument("--ancla", default=os.environ.get("RUNGGATE_ANCLA"),
+                    help="destino de las anclas del registro (por defecto, RUNGGATE_ANCLA)")
+    ap.add_argument("--ancla-ca", default=os.environ.get("RUNGGATE_ANCLA_CA"),
+                    help="certificado del colector de anclas (por defecto, RUNGGATE_ANCLA_CA)")
     ap.add_argument("--sello", help="ruta del sello (por defecto, sello.json junto a policy.yaml)")
     ap.add_argument("--sellar", action="store_true",
                     help="si no hay errores, escribe el sello con los hashes de lo que se acaba de validar")
@@ -1380,6 +1406,8 @@ def main(argv=None):
             tokens_doc = None
         if tokens_doc is not None:
             check_tokens_vs_permisos(tokens_doc, rep.permisos, rep)
+    if a.ancla:
+        check_ancla(a.ancla, a.ancla_ca, rep)
     if a.sellar and not rep.errors:
         seal_path.write_text(seal_document(rep.hashes), encoding="utf-8")
         rep.add(INFO, "SEALED", seal_path.name, f"configuración sellada ({config_digest(rep.hashes)[:16]})")

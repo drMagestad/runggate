@@ -69,6 +69,8 @@ MAX_MOTIVO_LEN = 500   # lo que escribe el agente entra al registro, pero acotad
 MAX_TAG_LEN = 64
 DEFAULT_TIMEOUT_S = 1.0
 DEFAULT_SUPERVISE_STALE_MS = 1000
+DEFAULT_ANCHOR_MAX_S = 60      # sin poder anclar el registro más que esto, el agente solo puede parar
+ANCHOR_RETRY_S = 5             # entre reintentos de anclar mientras el colector no responde
 LATIDO_MAX = 65536  # el contador de latido vuelve a 0 después de 65535
 
 
@@ -143,7 +145,7 @@ class Guardian:
     def __init__(self, log_path=None, clock=time.monotonic, approver=None,
                  tags_path=None, policy_path=None, predictive=True, supervise=True, supervise_period=0.1,
                  client_factory=modbus_client, anchor=None, seal_path=None, model_path=None, conector_factory=None,
-                 permisos_path=None):
+                 permisos_path=None, anchor_max_s=DEFAULT_ANCHOR_MAX_S):
         try:
             rt = load_runtime(tags_path, policy_path, model_path, seal_path=seal_path, permisos_path=permisos_path)
         except PolicyError as e:
@@ -216,6 +218,11 @@ class Guardian:
         self.locks = {e: threading.Lock() for e in self.equipos}
         self._call = threading.local()  # por hilo: si la escritura en curso ya salió al PLC
         self.interventions = 0
+        # Anclas del registro: si no se puede anclar por más de anchor_max_s, solo paradas.
+        self.anchor_max_s = anchor_max_s
+        self._ancla_estado = "ok"       # ok, fallando (envíos que no salen) o vencida (solo paradas)
+        self._ancla_reintento = 0.0
+        self._ancla_lock = threading.Lock()
         self._stop = threading.Event()
         self._watchdog = None
         self._beat = {}        # equipo -> último ciclo completo de la vigilancia (reloj real)
@@ -285,6 +292,10 @@ class Guardian:
     def _supervise(self, period):
         while not self._stop.wait(period):
             self._supervise_once()
+            try:
+                self._ancla_vencida()  # mantiene el ancla al día y anota si se pierde, aunque nadie escriba
+            except Exception:
+                pass
 
     def _supervise_once(self):
         """Un ciclo: leer, predecir y, si hace falta, parar. Renueva el latido de cada equipo que vio.
@@ -637,10 +648,55 @@ class Guardian:
                              f"({tag}={_fmt(self.paradas[tag])})."])
         return Decision(NOT_AUTHORIZED, tag, value, ["ACCESO"], [f"Este agente no tiene permiso para escribir {tag}."])
 
+    def _ancla_vencida(self):
+        """True si hace más de anchor_max_s que no se puede anclar el registro. Reintenta, anota los cambios."""
+        if self.log.anchor is None:
+            return False
+        with self._ancla_lock:
+            ahora = time.monotonic()
+            edad = ahora - self.log.ultima_ancla_ok
+            if (edad > self.anchor_max_s / 2 or self.log.anchor_error) and ahora - self._ancla_reintento >= ANCHOR_RETRY_S:
+                self._ancla_reintento = ahora
+                self.log.anclar_ahora()
+                edad = time.monotonic() - self.log.ultima_ancla_ok
+            error = self.log.anchor_error
+            nuevo = "vencida" if edad > self.anchor_max_s else ("fallando" if error else "ok")
+            viejo, self._ancla_estado = self._ancla_estado, nuevo
+        if nuevo != viejo:
+            if nuevo == "ok":
+                v, why = "ANCLA_RECUPERADA", "El colector de anclas responde otra vez: el agente vuelve a operar normalmente."
+            elif nuevo == "fallando":
+                v, why = "ANCLA_FALLIDA", (f"No se pudo mandar el ancla del registro ({error}). Si sigue así "
+                                           f"{self.anchor_max_s:g} s, el agente solo va a poder parar equipos.")
+            else:
+                v, why = "ANCLA_VENCIDA", (f"Hace más de {self.anchor_max_s:g} s que no se puede anclar el registro "
+                                           f"({error or 'sin respuesta'}): el agente solo puede parar equipos.")
+            self._log_safe({"ts": time.time(), "agent": "runggate", "verdict": v, "rules": ["ANCLA"],
+                            "reasons": [why[:MAX_MOTIVO_LEN]], "anchor_errors": self.log.anchor_errors,
+                            "runggate": self.PROTEGE})
+        return nuevo == "vencida"
+
+    def _ancla_block(self, tag, value):
+        """Sin ancla reciente del registro, solo la posición segura (como con la vigilancia ciega)."""
+        if not self._ancla_vencida():
+            return None
+        if tag in self.paradas:
+            try:
+                if self._to_raw(tag, self.normalize(tag, value)) == self._to_raw(tag, self.paradas[tag]):
+                    return None
+            except (ValueError, TypeError):
+                pass
+        return Decision(DENY, tag, value, ["ANCLA"],
+                        [f"Hace más de {self.anchor_max_s:g} s que el registro no se puede anclar en el colector "
+                         "externo: mientras tanto solo se permite llevar los equipos a su posición segura."])
+
     def _write_guarded(self, tag, value, motivo, entry, t0):
         eqs = self._deps_of(tag)
         if tag in self.tags and self.tags[tag]["equipo"] in self.en_sombra:
             return self._write_shadow(tag, value, eqs, entry, t0)
+        ancla = self._ancla_block(tag, value)
+        if ancla is not None:
+            return self._finish(ancla, entry, t0)
         with _Candados(self.locks, eqs):
             blind = self._blind_block(tag, value)
             if blind is not None:

@@ -6,6 +6,11 @@ Cambiar o sacar una línea del medio rompe la cadena. Borrar las últimas línea
 para eso están las anclas (`seq` y hash publicados en otro lado, por ejemplo un syslog
 remoto) y `verificar --ancla`.
 
+Desde la v0.10 las anclas pueden ir por syslog sobre TLS (RFC 5425), con el certificado del
+colector fijado: `tls://host:puerto` y RUNGGATE_ANCLA_CA. Por UDP no se sabe si llegan; por
+TLS cada envío fallido se cuenta, y RungGate restringe al agente a paradas si pasa demasiado
+tiempo sin poder anclar (ver Guardian).
+
 Un solo proceso escribe cada archivo: el candado exclusivo hace que un segundo RungGate
 sobre el mismo log no arranque, en vez de bifurcar la cadena.
 
@@ -19,10 +24,13 @@ import json
 import logging
 import logging.handlers
 import os
+import socket
+import ssl
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 GENESIS = "0" * 64
 
@@ -86,6 +94,77 @@ def syslog_anchor(address):
     return lambda a: logger.info("runggate-ancla " + json.dumps(a, sort_keys=True))
 
 
+class AnclaTLS:
+    """Manda anclas a un colector syslog por TLS (RFC 5425: syslog RFC 5424 con largo delante).
+
+    `ca` es el certificado del colector (PEM o DER) o el de la CA que lo emitió: solo se acepta
+    un colector que lo presente y cuyo nombre coincida con `host`. Mínimo TLS 1.2. Cada envío
+    espera a que el sistema acepte los bytes; un error cierra la conexión y lanza la excepción,
+    para que el registro la cuente. La conexión se rehace en el envío siguiente.
+    """
+
+    def __init__(self, host, port, ca, timeout=2.0, app="runggate"):
+        self.host, self.port, self.timeout, self.app = host, int(port), timeout, app
+        raw = Path(ca).read_bytes()
+        self.ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+        self.ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if raw.lstrip().startswith(b"-----BEGIN"):
+            self.ctx.load_verify_locations(cadata=raw.decode("ascii"))
+        else:
+            self.ctx.load_verify_locations(cadata=raw)
+        self._sock = None
+        self._lock = threading.Lock()
+
+    def _conectar(self):
+        s = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            self._sock = self.ctx.wrap_socket(s, server_hostname=self.host)
+        except Exception:
+            s.close()
+            raise
+
+    def mensaje(self, anchor):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(anchor.get("ts", time.time())))
+        cuerpo = "runggate-ancla " + json.dumps(anchor, sort_keys=True)
+        # PRI 110 = facility log audit (13) * 8 + severidad informativa (6).
+        msg = f"<110>1 {ts} {socket.gethostname()[:255] or '-'} {self.app} {os.getpid()} ANCLA - {cuerpo}".encode()
+        return str(len(msg)).encode() + b" " + msg
+
+    def __call__(self, anchor):
+        data = self.mensaje(anchor)
+        with self._lock:
+            try:
+                if self._sock is None:
+                    self._conectar()
+                self._sock.sendall(data)
+            except Exception:
+                self.cerrar()
+                raise
+
+    def cerrar(self):
+        s, self._sock = self._sock, None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def crear_ancla(destino, ca=None):
+    """El destino de las anclas a partir de RUNGGATE_ANCLA. Devuelve (función, tipo).
+
+    tipo es "tls" (syslog sobre TLS), "udp" (syslog sin protección: solo laboratorio) o "local"
+    (socket del syslog de esta máquina, como /dev/log)."""
+    if destino.startswith("tls://"):
+        u = urlsplit(destino)
+        if not u.hostname or not u.port:
+            raise ValueError("RUNGGATE_ANCLA: usá tls://host:puerto")
+        if not ca:
+            raise ValueError("con anclas por TLS hace falta RUNGGATE_ANCLA_CA (el certificado del colector o de su CA)")
+        return AnclaTLS(u.hostname, u.port, ca), "tls"
+    return syslog_anchor(destino), ("udp" if ":" in destino else "local")
+
+
 class AuditLog:
     ANCHOR_EVERY = 100
     ANCHOR_PERIOD_S = 60.0
@@ -94,6 +173,8 @@ class AuditLog:
         self.path = Path(path)
         self.anchor = anchor
         self.anchor_errors = 0
+        self.anchor_error = None              # el último error al anclar (None si el último envío anduvo)
+        self.ultima_ancla_ok = time.monotonic()
         self._lock = threading.Lock()  # la vigilancia y las escrituras registran desde hilos distintos
         self._broken = None
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,8 +250,22 @@ class AuditLog:
             return
         try:
             self.anchor({"registro": self.path.name, "seq": self.seq, "hash": self.prev, "tipo": kind, "ts": time.time()})
-        except Exception:
-            self.anchor_errors += 1  # un ancla perdida no frena la planta; queda contada
+        except Exception as e:
+            self.anchor_errors += 1  # un ancla perdida no frena la planta: queda contada y el Guardian decide
+            self.anchor_error = f"{type(e).__name__}: {e}"[:200]
+            return False
+        self.anchor_error = None
+        self.ultima_ancla_ok = time.monotonic()
+        return True
+
+    def anclar_ahora(self, kind="verificacion"):
+        """Manda un ancla ya. Devuelve True si salió (o si no hay destino configurado)."""
+        with self._lock:
+            if self._fd is None:
+                return False
+            if self.anchor is None:
+                return True
+            return self._send_anchor(kind)
 
     def close(self):
         with self._lock:
@@ -178,6 +273,9 @@ class AuditLog:
                 return
             self._send_anchor("cierre")
             self._release()
+        cerrar = getattr(self.anchor, "cerrar", None)
+        if cerrar:
+            cerrar()
 
     @staticmethod
     def verify(path):

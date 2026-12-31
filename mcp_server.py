@@ -14,7 +14,10 @@ Variables de entorno:
                                 certificado y clave; obligatorios si RUNGGATE_HOST no es local.
   RUNGGATE_SUPERVISE=1|0        vigilancia continua dentro del servicio (default 1).
   RUNGGATE_LOG=ruta             archivo de auditoría (default audit.jsonl).
-  RUNGGATE_ANCLA=destino        syslog para las anclas del registro: host:puerto (UDP) o /dev/log.
+  RUNGGATE_ANCLA=destino        anclas del registro: tls://host:puerto (syslog sobre TLS, RFC 5425), o
+                                host:puerto (UDP, solo laboratorio) o /dev/log.
+  RUNGGATE_ANCLA_CA=ruta        certificado del colector de anclas (o de su CA), PEM o DER. Obligatorio con tls://.
+  RUNGGATE_ANCLA_MAX_S=60       sin poder anclar por más que esto, el agente solo puede parar equipos (5 a 3600).
   RUNGGATE_CONTEXT=ruta         solo para el banco: alarmas, tickets, correos, chat y documentos
                                 simulados que verá el agente. Sin esta variable no se publican.
 
@@ -35,9 +38,9 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer  # SDK mcp 2.x
 from mcp.server.transport_security import TransportSecuritySettings
 
-from runggate.audit import syslog_anchor
+from runggate.audit import crear_ancla
 from runggate.engine import ALLOW, APPROVAL
-from runggate.guardian import (NOT_CONFIRMED, REVERTED, SHADOW, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
+from runggate.guardian import (DEFAULT_ANCHOR_MAX_S, NOT_CONFIRMED, REVERTED, SHADOW, WINDOW_ALERT, WRITE_FAILED, WRITE_UNCERTAIN,
                                Guardian, modbus_client)
 from runggate.permisos import NOT_AUTHORIZED
 from runggate.tokens import TokenStore
@@ -275,15 +278,32 @@ def serve(guardian, tokens, host, port, cert=None, key=None, context=None):
         guardian.close()
 
 
+def anchor_max_s(env):
+    v = float(env.get("RUNGGATE_ANCLA_MAX_S", DEFAULT_ANCHOR_MAX_S))
+    if not 5 <= v <= 3600:
+        raise ValueError("RUNGGATE_ANCLA_MAX_S tiene que estar entre 5 y 3600 segundos")
+    return v
+
+
 def make_guardian(env=os.environ, client_factory=modbus_client, conector_factory=None):
-    anchor = syslog_anchor(env["RUNGGATE_ANCLA"]) if env.get("RUNGGATE_ANCLA") else None
-    return Guardian(
+    anchor, tipo = (crear_ancla(env["RUNGGATE_ANCLA"], env.get("RUNGGATE_ANCLA_CA"))
+                    if env.get("RUNGGATE_ANCLA") else (None, None))
+    g = Guardian(
         log_path=env.get("RUNGGATE_LOG") or None,
         supervise=env.get("RUNGGATE_SUPERVISE", "1") == "1",
         anchor=anchor,
         client_factory=client_factory,
         conector_factory=conector_factory,
+        anchor_max_s=anchor_max_s(env),
     )
+    aviso = {None: ("SIN_ANCLAS", "No hay anclas del registro (RUNGGATE_ANCLA): si alguien borra las últimas "
+                                  "líneas, no se va a notar. En una planta, mandalas a otro equipo por TLS."),
+             "udp": ("ANCLA_SIN_PROTECCION", "Las anclas van por syslog UDP: no se sabe si llegan y cualquiera puede "
+                                              "mandar anclas falsas. Solo para laboratorio; en una planta, tls://.")}.get(tipo)
+    if aviso:
+        g._log_safe({"ts": time.time(), "agent": "runggate", "verdict": aviso[0], "rules": ["ANCLA"],
+                     "reasons": [aviso[1]], "runggate": True})
+    return g
 
 
 def avisos_de_tokens(guardian):
