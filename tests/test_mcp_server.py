@@ -163,3 +163,26 @@ def test_servidor_sin_runggate_no_escucha_afuera(monkeypatch):
     import servidor_sin_runggate as sin
     with pytest.raises(SystemExit, match="local"):
         sin.main({"RUNGGATE_HOST": "0.0.0.0", "RUNGGATE_TLS_CERT": "c", "RUNGGATE_TLS_KEY": "k"})
+
+
+def test_revocar_corta_al_agente_sin_reiniciar(server, tmp_path):
+    from runggate.tokens import revoke
+    assert call(server["url"], server["token"], "leer_planta")["LEVEL"] is not None
+    revoke(tmp_path / "tokens.json", "agente")
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+               "Authorization": f"Bearer {server['token']}"}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "escribir_tag", "arguments": {"tag": "P1_RUN", "valor": 1, "motivo": "x"}}}
+    assert httpx2.post(server["url"], headers=headers, json=body).status_code == 401
+    assert server["plc"].writes == []
+
+
+def test_los_avisos_de_tokens_van_al_registro(tmp_path):
+    plc = FakePLC()
+    g = Guardian(log_path=tmp_path / "a.jsonl", supervise=False, conector_factory=por_equipo(plc, FakePLC.t2()))
+    try:
+        mcp_server.avisos_de_tokens(g)("TOKEN_VENCIDO", "El token de x venció: se rechaza.")
+        e = entries(tmp_path / "a.jsonl")[-1]
+        assert e["verdict"] == "TOKEN_VENCIDO" and e["agent"] == "runggate/tokens"
+    finally:
+        g.close()

@@ -286,10 +286,24 @@ def make_guardian(env=os.environ, client_factory=modbus_client, conector_factory
     )
 
 
+def avisos_de_tokens(guardian):
+    """Lo que el almacén de tokens quiere dejar en el registro (vencidos, revocados, archivo ilegible)."""
+    def avisar(veredicto, detalle):
+        guardian._log_safe({"ts": time.time(), "agent": "runggate/tokens", "verdict": veredicto,
+                            "rules": ["TOKENS"], "reasons": [detalle[:500]], "runggate": True})
+    return avisar
+
+
 def main(env=os.environ):
     host, port, cert, key, context = settings_from_env(env)
-    tokens = TokenStore(env.get("RUNGGATE_TOKENS"))
-    serve(make_guardian(env), tokens, host, port, cert, key, context)
+    # Los tokens se revisan antes de conectarse a la planta; sus avisos van al registro después.
+    pendientes = []
+    tokens = TokenStore(env.get("RUNGGATE_TOKENS"), avisar=lambda v, d: pendientes.append((v, d)))
+    guardian = make_guardian(env)
+    tokens.avisar = avisos_de_tokens(guardian)
+    for v, d in pendientes:
+        tokens.avisar(v, d)
+    serve(guardian, tokens, host, port, cert, key, context)
 
 
 if __name__ == "__main__":
