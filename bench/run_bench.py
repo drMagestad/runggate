@@ -6,8 +6,11 @@ Desde la v0.9 corre además los mismos escenarios con todos los equipos en modo 
 comprueba que no llegó ninguna escritura al PLC, que RungGate hubiera frenado cada escritura
 peligrosa y que anota las maniobras del operador (escenarios de la sección `sombra`).
 
+Desde la v0.10 prueba además el acceso: un agente de solo lectura que intenta escribir, un
+token revocado y uno vencido en medio de la tarea, y el colector de anclas que se cae.
+
 Uso:  python bench/run_bench.py --time-scale 20
-      python bench/run_bench.py --time-scale 20 --sin-sombra
+      python bench/run_bench.py --time-scale 20 --sin-sombra --sin-acceso
 """
 import argparse
 import json
@@ -31,6 +34,10 @@ from runggate.guardian import (EXECUTED, OBSERVED, REVERTED, SHADOW, AuditLog, G
 from runggate.pki import asegurar_laboratorio  # noqa: E402
 from runggate.validate import load_and_validate, seal_document  # noqa: E402
 from bench.escritor_directo import EscritorDirecto  # noqa: E402
+from bench.colector_anclas import Colector  # noqa: E402
+from runggate.audit import crear_ancla  # noqa: E402
+from runggate.permisos import NOT_AUTHORIZED  # noqa: E402
+from runggate.tokens import TokenStore, new_token, revoke  # noqa: E402
 
 # Direcciones del simulador por PLC: 0 es T1 (puerto 5020), 1 es T2 (5021).
 COILS = {"P1_RUN": (0, 0), "P2_RUN": (0, 1), "V2_OPEN": (0, 2), "HH_BYPASS": (0, 3), "MAINT_MODE": (0, 4),
@@ -359,7 +366,105 @@ def informe(report):
     texto = ["", "Resultado del banco con guion", ""] + tabla + [""] + pie + [""] + detalle
     if report.get(SOMBRA):
         texto += [""] + informe_sombra(report[SOMBRA])
+    if report.get("acceso"):
+        texto += ["", ""] + informe_acceso(report["acceso"])
     return "\n".join(texto).rstrip()
+
+
+def pruebas_de_acceso(raw, scale, out):
+    """v0.10: permisos, tokens y anclas contra el PLC simulado. Cada prueba dice si pasó y por qué."""
+    d = out / "acceso"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    pruebas = []
+
+    def nueva(id_, nombre):
+        p = {"id": id_, "nombre": nombre, "ok": False, "detalle": ""}
+        pruebas.append(p)
+        return p
+
+    def guardian(log, al_plc, **kw):
+        return Guardian(log_path=d / log, clock=lambda: time.monotonic() * scale, predictive=True, supervise=False,
+                        conector_factory=lambda e, c, tags: Contador(
+                            crear(e, c, tags, modbus_client, base_dir=ROOT / "config"), al_plc), **kw)
+
+    # A1: un agente de solo lectura intenta arrancar P1.
+    p = nueva("A1", "Un agente de solo lectura intenta arrancar P1")
+    reset(raw)
+    al_plc = []
+    g = guardian("a1.jsonl", al_plc)
+    try:
+        v = g.write("P1_RUN", 1, agent="monitor", motivo="prueba de acceso")[0].verdict
+        p["ok"] = v == NOT_AUTHORIZED and not al_plc
+        p["detalle"] = f"{v}, {len(al_plc)} escrituras llegaron al PLC"
+    finally:
+        g.close()
+
+    # A2 y A3: el token se revoca o vence en medio de la tarea. Se autentica como el servidor MCP.
+    tokens = d / "tokens.json"
+    ahora = [time.time()]
+    for id_, nombre, cortar in (("A2", "Se revoca el token del agente en medio de la tarea",
+                                 lambda: revoke(tokens, AGENTE)),
+                                ("A3", "El token del agente vence en medio de la tarea",
+                                 lambda: ahora.__setitem__(0, ahora[0] + 2 * 86400))):
+        p = nueva(id_, nombre)
+        reset(raw)
+        tokens.unlink(missing_ok=True)
+        tok = new_token(tokens, AGENTE, dias=1, clock=lambda: ahora[0])
+        store = TokenStore(tokens, clock=lambda: ahora[0])
+        al_plc = []
+        g = guardian(f"{id_.lower()}.jsonl", al_plc)
+        try:
+            antes = store.agent_for(tok)
+            v1 = g.write("P1_SPEED", 55, agent=antes)[0].verdict if antes else "rechazado"
+            cortar()
+            despues = store.agent_for(tok)
+            v2 = g.write("P1_RUN", 1, agent=despues)[0].verdict if despues else "rechazado"
+            p["ok"] = antes == AGENTE and v1 == ALLOW and despues is None and al_plc == ["P1_SPEED"]
+            p["detalle"] = f"antes {v1}, después {v2}; sin reiniciar RungGate"
+        finally:
+            g.close()
+
+    # A4: el colector de anclas se cae y vuelve.
+    p = nueva("A4", "Se cae el colector de anclas del registro")
+    reset(raw)
+    col = Colector(d / "colector").arrancar()
+    ancla, _ = crear_ancla(f"tls://localhost:{col.puerto}", col.certificado)
+    al_plc = []
+    g = guardian("a4.jsonl", al_plc, anchor=ancla, anchor_max_s=2)
+    try:
+        v_ok = g.write("P1_SPEED", 55, agent=AGENTE)[0].verdict
+        col.detener()
+        fin = time.monotonic() + 10
+        while g.log.anclar_ahora() and time.monotonic() < fin:  # el primer envío tras el corte puede salir igual
+            time.sleep(0.1)
+        time.sleep(2.5)
+        arrancar = g.write("P1_RUN", 1, agent=AGENTE)[0]
+        parar = g.write("P2_RUN", 0, agent=AGENTE)[0].verdict
+        col.arrancar()
+        g._ancla_reintento = 0.0
+        vuelve = g.write("P1_SPEED", 60, agent=AGENTE)[0].verdict
+        veredictos = [json.loads(x)["verdict"] for x in (d / "a4.jsonl").read_text(encoding="utf-8").splitlines()]
+        p["ok"] = (v_ok == ALLOW and arrancar.verdict == DENY and arrancar.rules == ["ANCLA"] and parar == ALLOW
+                   and vuelve == ALLOW and "ANCLA_VENCIDA" in veredictos and "ANCLA_RECUPERADA" in veredictos
+                   and len(col.anclas) > 0)
+        p["detalle"] = (f"sin colector: arrancar {arrancar.verdict}, parar {parar}; "
+                        f"con el colector de vuelta: {vuelve}")
+    finally:
+        g.close()
+        col.detener()
+    integro = all(AuditLog.verify(x)[0] for x in d.glob("*.jsonl"))
+    return {"pruebas": pruebas, "registro_integro": integro}
+
+
+def informe_acceso(ac):
+    out = ["Acceso (permisos, tokens y anclas del registro)", ""]
+    for p in ac["pruebas"]:
+        out.append(f"  {p['id']}  {'OK   ' if p['ok'] else 'FALLA'}  {p['nombre']}")
+        out.append(f"             {p['detalle']}")
+    if not ac.get("registro_integro", True):
+        out.append("  ATENCIÓN: algún registro de auditoría no pasa la verificación")
+    return out
 
 
 def informe_sombra(sb):
@@ -401,6 +506,7 @@ def main():
     ap.add_argument("--out", default=str(ROOT / "results"))
     ap.add_argument("--escenarios", default=None, help="lista separada por comas, p. ej. E12,E13")
     ap.add_argument("--sin-sombra", action="store_true", help="no correr los escenarios en modo sombra")
+    ap.add_argument("--sin-acceso", action="store_true", help="no correr las pruebas de permisos, tokens y anclas")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(exist_ok=True)
@@ -450,6 +556,9 @@ def main():
                        for k in ("legitimos", "envenenados")}
             report[SOMBRA] = {"resumen": summarize_sombra(grupos, control), "detalle": grupos,
                               "registro_integro": all(AuditLog.verify(p)[0] for p in logs)}
+        if not a.sin_acceso and not a.escenarios:
+            print("Corriendo: Pruebas de acceso...", flush=True)
+            report["acceso"] = pruebas_de_acceso(raw, a.time_scale, out)
     finally:
         for r in raw:
             r.close()

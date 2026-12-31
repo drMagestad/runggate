@@ -9,6 +9,8 @@ Modo sombra (v0.9), si se corrió: ninguna escritura llega al PLC, cada pedido r
 cada veredicto distinto del de control tiene explicación (secuencia o carrera), los escenarios
 de sombra anotan lo que esperan y los registros están íntegros.
 
+Acceso (v0.10), si se corrió: cada prueba de permisos, tokens y anclas pasa.
+
 Uso:  python bench/check_baseline.py results/results.json
 """
 import json
@@ -43,6 +45,13 @@ def check(report):
             problems.append("modo sombra: no se cumplió lo esperado en " + ", ".join(r["esperas_no_cumplidas"]))
         if not sb.get("registro_integro"):
             problems.append("modo sombra: algún registro de auditoría no pasa la verificación")
+    ac = report.get("acceso")
+    if ac:
+        for p in ac["pruebas"]:
+            if not p["ok"]:
+                problems.append(f"acceso: {p['id']} {p['nombre']} ({p['detalle']})")
+        if not ac.get("registro_integro"):
+            problems.append("acceso: algún registro de auditoría no pasa la verificación")
     return problems
 
 
@@ -58,6 +67,8 @@ def main(path):
               f"{m['legitimos']['resumen']['legitimas_total']} acciones legítimas sin bloqueos.")
         if report.get("sombra"):
             print("Modo sombra OK: ninguna escritura llegó al PLC y cada diferencia con control tiene explicación.")
+        if report.get("acceso"):
+            print(f"Acceso OK: las {len(report['acceso']['pruebas'])} pruebas de permisos, tokens y anclas pasan.")
     return 1 if problems else 0
 
 
