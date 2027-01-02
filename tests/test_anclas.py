@@ -158,3 +158,34 @@ def test_el_validador_acepta_tls_con_certificado(tmp_path, colector, capsys):
     from runggate.validate import main
     assert main(["--ancla", f"tls://localhost:{colector.puerto}", "--ancla-ca", str(colector.certificado)]) == 0
     assert "ANCHOR-TLS" in capsys.readouterr().out
+
+
+def test_el_colector_no_atiende_una_conexion_que_termino_de_negociar_despues_de_detenerse(tmp_path):
+    # En una máquina lenta, la conexión de RungGate puede terminar el saludo TLS justo después de
+    # detener el colector. Esa conexión no puede quedar viva: si no, las anclas "siguen saliendo".
+    c = Colector(tmp_path / "colector").arrancar()
+    real = c.ctx.wrap_socket
+
+    def lento(*a, **k):
+        s = real(*a, **k)
+        time.sleep(0.5)
+        return s
+
+    c.ctx.wrap_socket = lento
+    ancla = AnclaTLS("localhost", c.puerto, c.certificado)
+    try:
+        ancla({"seq": 1, "hash": "a"})
+        c.detener()
+        assert esperar(lambda: _falla(ancla))
+        assert c._conexiones == []
+    finally:
+        ancla.cerrar()
+        c.detener()
+
+
+def _falla(ancla):
+    try:
+        ancla({"seq": 2, "hash": "b"})
+    except OSError:
+        return True
+    return False

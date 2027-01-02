@@ -43,7 +43,8 @@ class Colector:
         srv.bind(("127.0.0.1", self.puerto))
         srv.listen()
         self.puerto = srv.getsockname()[1]
-        self._srv = srv
+        with self._lock:
+            self._srv = srv
         threading.Thread(target=self._aceptar, args=(srv,), daemon=True).start()
         return self
 
@@ -54,12 +55,24 @@ class Colector:
             except OSError:
                 return
             try:
+                s.settimeout(5)
                 c = self.ctx.wrap_socket(s, server_side=True)
+                c.settimeout(None)
             except (OSError, ssl.SSLError):
                 s.close()
                 continue
             with self._lock:
-                self._conexiones.append(c)
+                vigente = self._srv is srv
+                if vigente:
+                    self._conexiones.append(c)
+            if not vigente:
+                # Se detuvo mientras se negociaba TLS: esta conexión ya no se atiende.
+                try:
+                    c.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                c.close()
+                return
             threading.Thread(target=self._leer, args=(c,), daemon=True).start()
 
     def _leer(self, c):
@@ -83,7 +96,8 @@ class Colector:
                         self.anclas.append(json.loads(cuerpo[1]))
 
     def detener(self):
-        srv, self._srv = self._srv, None
+        with self._lock:
+            srv, self._srv = self._srv, None
         if srv is not None:
             try:
                 srv.shutdown(socket.SHUT_RDWR)  # despierta al hilo que espera en accept()
